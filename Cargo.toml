@@ -1,0 +1,26 @@
+[package]
+name = "git-preview"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Preview any Git ref (branch, PR, commit) in the browser, selected via ?git= and a cookie"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+form_urlencoded = "1"
+percent-encoding = "2"
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"

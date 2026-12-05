@@ -1,0 +1,24 @@
+# Example only: example.com is a placeholder. Put a reverse proxy with login and TLS in front.
+services:
+  git-preview:
+    image: ghcr.io/magicalwig34653/git-preview:latest
+    environment:
+      REPO_URL: https://github.com/example/site.git
+      DEFAULT_REF: main
+      REF_PARAM: git
+      COOKIE_NAME: preview_ref
+      DOCROOT_SUBDIR: ""
+      MAX_REFS: "20"
+      CLEANUP_DAYS: "7"
+      MAX_DISK_MB: "2048"
+    volumes: [data:/data]
+    networks: [proxy]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
+volumes: { data: {} }
+networks: { proxy: { external: true } }

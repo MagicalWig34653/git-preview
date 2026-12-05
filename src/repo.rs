@@ -1,0 +1,395 @@
+//! Git access: one bare, blobless repository, fetch, resolve, one `git worktree` per stand.
+//! Git runs as a program with an argument list, never through a shell. Directory names are always
+//! full commit ids that came out of Git, never user input.
+use crate::config::Config;
+use crate::refs::{RefInput, is_full_sha};
+use crate::state::{StandInfo, State, eviction_order, expired};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as SyncMutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// ref does not exist in the remote, or commit not reachable from a branch or PR
+    NotFound,
+    /// `MAX_DISK_MB` reached
+    Full,
+    /// Git or disk failed (details only in the log)
+    Unavailable,
+}
+
+pub struct Repo {
+    cfg: Config,
+    git_dir: PathBuf,
+    stands_dir: PathBuf,
+    state_file: PathBuf,
+    /// serialises all writing Git work (fetch, worktree add/remove)
+    git_lock: Mutex<Fetch>,
+    state: SyncMutex<State>,
+}
+
+#[derive(Default)]
+struct Fetch {
+    last: Option<Instant>,
+    default_sha: Option<String>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Repo {
+    /// Creates the data layout and the bare, blobless repository (no network access).
+    pub async fn open(cfg: Config) -> Result<Repo, String> {
+        let git_dir = cfg.data_dir.join("repo.git");
+        let stands_dir = cfg.data_dir.join("stands");
+        let state_file = cfg.data_dir.join("state.json");
+        tokio::fs::create_dir_all(&stands_dir)
+            .await
+            .map_err(|e| format!("cannot create {}: {e}", stands_dir.display()))?;
+        let state = std::fs::read(&state_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let repo = Repo {
+            git_dir,
+            stands_dir,
+            state_file,
+            git_lock: Mutex::new(Fetch::default()),
+            state: SyncMutex::new(state),
+            cfg,
+        };
+        if !repo.git_dir.join("HEAD").exists() {
+            repo.init_bare()
+                .await
+                .map_err(|_| "cannot initialise the repository".to_string())?;
+        }
+        Ok(repo)
+    }
+
+    async fn init_bare(&self) -> Result<(), Error> {
+        let dir = self.git_dir.to_string_lossy().into_owned();
+        git(None, &["init", "--quiet", "--bare", &dir]).await?;
+        let url = self.cfg.repo_url.as_str();
+        for args in [
+            &["config", "core.repositoryformatversion", "1"][..],
+            &["config", "extensions.partialClone", "origin"],
+            &["config", "gc.auto", "0"],
+            &["config", "remote.origin.url", url],
+            &["config", "remote.origin.promisor", "true"],
+            &["config", "remote.origin.partialclonefilter", "blob:none"],
+            &["config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/pull/*/head:refs/pull/*/head",
+            ],
+        ] {
+            self.git(args).await?;
+        }
+        Ok(())
+    }
+
+    pub fn stand_dir(&self, sha: &str) -> PathBuf {
+        debug_assert!(is_full_sha(sha));
+        self.stands_dir.join(sha)
+    }
+
+    /// `?git=`: resolve against the remote refs and make sure the stand exists.
+    pub async fn select(&self, input: &RefInput) -> Result<String, Error> {
+        let mut f = self.git_lock.lock().await;
+        self.fetch(&mut f).await;
+        let sha = self.resolve(input).await?;
+        self.ensure_and_cleanup(&mut f, &sha).await?;
+        Ok(sha)
+    }
+
+    /// Stand to serve for a request: the one from the cookie if it is a known commit, otherwise
+    /// `DEFAULT_REF`. Returns the commit id.
+    pub async fn stand_for(&self, cookie: Option<&str>) -> Result<String, Error> {
+        if let Some(sha) = cookie.filter(|s| is_full_sha(s)) {
+            if self.stand_dir(sha).is_dir() {
+                self.touch(sha);
+                return Ok(sha.to_string());
+            }
+            // stand was cleaned up: bring it back if the commit is still reachable
+            let mut f = self.git_lock.lock().await;
+            if self.resolve(&RefInput::Commit(sha.to_string())).await.is_ok() {
+                self.ensure_and_cleanup(&mut f, sha).await?;
+                return Ok(sha.to_string());
+            }
+        }
+        self.default_stand().await
+    }
+
+    /// Fetches and creates the default stand; also used at startup.
+    pub async fn default_stand(&self) -> Result<String, Error> {
+        let mut f = self.git_lock.lock().await;
+        if !self.fetch_due(&f)
+            && let Some(sha) = f.default_sha.clone().filter(|s| self.stand_dir(s).is_dir())
+        {
+            drop(f);
+            self.touch(&sha);
+            return Ok(sha);
+        }
+        self.fetch(&mut f).await;
+        let sha = self
+            .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        f.default_sha = Some(sha.clone());
+        self.ensure_and_cleanup(&mut f, &sha).await?;
+        Ok(sha)
+    }
+
+    /// Periodic cleanup (days, count, disk) without creating anything.
+    pub async fn cleanup(&self) {
+        let f = self.git_lock.lock().await;
+        let default = f.default_sha.clone();
+        self.cleanup_locked(default.as_deref(), None).await;
+    }
+
+    fn fetch_due(&self, f: &Fetch) -> bool {
+        f.last
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(self.cfg.fetch_interval_secs))
+    }
+
+    async fn fetch(&self, f: &mut Fetch) {
+        if !self.fetch_due(f) {
+            return;
+        }
+        f.last = Some(Instant::now());
+        if self
+            .git(&[
+                "fetch",
+                "--quiet",
+                "--prune",
+                "--no-tags",
+                "--filter=blob:none",
+                "origin",
+            ])
+            .await
+            .is_err()
+        {
+            tracing::warn!("fetch failed, using the refs already known");
+        }
+    }
+
+    async fn resolve(&self, input: &RefInput) -> Result<String, Error> {
+        let rev = match input {
+            RefInput::Pr(n) => format!("refs/pull/{n}/head^{{commit}}"),
+            RefInput::Branch(b) => format!("refs/heads/{b}^{{commit}}"),
+            RefInput::Commit(c) => format!("{c}^{{commit}}"),
+            RefInput::Clear => return Err(Error::NotFound),
+        };
+        let sha = self
+            .git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &rev])
+            .await
+            .map_err(|_| Error::NotFound)?;
+        if !is_full_sha(&sha) {
+            return Err(Error::NotFound);
+        }
+        if matches!(input, RefInput::Commit(_)) {
+            let contains = self
+                .git(&[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "--contains",
+                    &sha,
+                    "refs/heads",
+                    "refs/pull",
+                ])
+                .await
+                .map_err(|_| Error::NotFound)?;
+            if contains.is_empty() {
+                return Err(Error::NotFound);
+            }
+        }
+        Ok(sha)
+    }
+
+    async fn ensure_and_cleanup(&self, f: &mut Fetch, sha: &str) -> Result<(), Error> {
+        let created = self.ensure_stand(sha).await?;
+        self.touch(sha);
+        if created {
+            let default = f.default_sha.clone();
+            self.cleanup_locked(default.as_deref(), Some(sha)).await;
+            if !self.stand_dir(sha).is_dir() {
+                return Err(Error::Full);
+            }
+        }
+        Ok(())
+    }
+
+    /// One stand = one `git worktree` at `stands/<sha>`. Returns true if it was created now.
+    async fn ensure_stand(&self, sha: &str) -> Result<bool, Error> {
+        let dir = self.stand_dir(sha);
+        if dir.join(".git").is_file() {
+            return Ok(false);
+        }
+        if dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        let _ = self.git(&["worktree", "prune"]).await;
+        let path = dir.to_string_lossy().into_owned();
+        if self
+            .git(&["worktree", "add", "--quiet", "--detach", &path, sha])
+            .await
+            .is_err()
+        {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            let _ = self.git(&["worktree", "prune"]).await;
+            return Err(Error::Unavailable);
+        }
+        let t = now();
+        self.state.lock().unwrap().stands.insert(
+            sha.to_string(),
+            StandInfo {
+                created: t,
+                last_access: t,
+            },
+        );
+        self.save();
+        Ok(true)
+    }
+
+    async fn remove_stand(&self, sha: &str) {
+        let dir = self.stand_dir(sha);
+        let path = dir.to_string_lossy().into_owned();
+        if self.git(&["worktree", "remove", "--force", &path]).await.is_err() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            let _ = self.git(&["worktree", "prune"]).await;
+        }
+        self.state.lock().unwrap().stands.remove(sha);
+        self.save();
+        tracing::info!(stand = sha, "stand removed");
+    }
+
+    /// Applies `CLEANUP_DAYS`, `MAX_REFS` and `MAX_DISK_MB`. The default stand is kept; `new` is
+    /// kept for days and count, and removed last if the disk limit cannot be met otherwise.
+    async fn cleanup_locked(&self, default: Option<&str>, new: Option<&str>) {
+        self.forget_missing();
+        let protect: Vec<&str> = default.into_iter().chain(new).collect();
+        let snapshot = self.state.lock().unwrap().clone();
+        for sha in expired(&snapshot, now(), self.cfg.cleanup_days, self.cfg.max_refs, &protect) {
+            self.remove_stand(&sha).await;
+        }
+        let limit = self.cfg.max_disk_mb.saturating_mul(1024 * 1024);
+        loop {
+            if disk_usage(&self.cfg.data_dir).await <= limit {
+                return;
+            }
+            let snapshot = self.state.lock().unwrap().clone();
+            let victim = eviction_order(&snapshot, &protect)
+                .into_iter()
+                .next()
+                .or_else(|| new.filter(|n| Some(*n) != default).map(str::to_string));
+            match victim {
+                Some(sha) if snapshot.stands.contains_key(&sha) => self.remove_stand(&sha).await,
+                _ => return,
+            }
+        }
+    }
+
+    /// Drops state entries whose directory vanished (e.g. removed by hand).
+    fn forget_missing(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stands
+            .retain(|k, _| is_full_sha(k) && self.stands_dir.join(k).is_dir());
+    }
+
+    fn touch(&self, sha: &str) {
+        let t = now();
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            match st.stands.get_mut(sha) {
+                // write at most once a minute per stand
+                Some(i) if t.saturating_sub(i.last_access) >= 60 || i.last_access > t => {
+                    i.last_access = t;
+                    true
+                }
+                Some(i) => {
+                    i.last_access = t;
+                    false
+                }
+                None => false,
+            }
+        };
+        if changed {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let json = serde_json::to_vec_pretty(&*self.state.lock().unwrap()).unwrap_or_default();
+        let tmp = self.state_file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json)
+            .and_then(|_| std::fs::rename(&tmp, &self.state_file))
+            .is_err()
+        {
+            tracing::warn!("cannot write state.json");
+        }
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<String, Error> {
+        git(Some(&self.git_dir), args).await
+    }
+}
+
+async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
+    let mut cmd = Command::new("git");
+    if let Some(d) = dir {
+        cmd.arg("--git-dir").arg(d);
+    }
+    let out = cmd
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| {
+            tracing::error!("cannot run git: {e}");
+            Error::Unavailable
+        })?;
+    if !out.status.success() {
+        tracing::debug!(
+            cmd = args.first().copied().unwrap_or(""),
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Err(Error::Unavailable);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Apparent size of all files below `dir` in bytes (symlinks not followed).
+pub async fn disk_usage(dir: &Path) -> u64 {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut total = 0u64;
+        let mut todo = vec![dir];
+        while let Some(d) = todo.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let Ok(m) = e.path().symlink_metadata() else { continue };
+                if m.is_dir() {
+                    todo.push(e.path());
+                } else {
+                    total += m.len();
+                }
+            }
+        }
+        total
+    })
+    .await
+    .unwrap_or(0)
+}
