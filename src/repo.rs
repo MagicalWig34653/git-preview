@@ -361,11 +361,14 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
             Error::Unavailable
         })?;
     if !out.status.success() {
-        tracing::debug!(
-            cmd = args.first().copied().unwrap_or(""),
-            "git failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        // stderr goes only to the operator log, never to a page; REPO_URL holds no credentials
+        let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(400).collect();
+        let cmd = args.first().copied().unwrap_or("");
+        if err.is_empty() {
+            tracing::debug!(cmd, "git failed");
+        } else {
+            tracing::warn!(cmd, "git failed: {err}");
+        }
         return Err(Error::Unavailable);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())

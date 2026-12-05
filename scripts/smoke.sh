@@ -3,10 +3,13 @@
 #   scripts/smoke.sh linux/amd64|linux/arm64 [image]
 # Starts only its own container (git-preview-smoke-*) and removes only that one.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 PLATFORM=${1:?platform, e.g. linux/arm64}
 IMAGE=${2:-git-preview:abnahme}
 NAME="git-preview-smoke-${PLATFORM#linux/}-$$"
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/git-preview-smoke.XXXXXX")
+# below the repo (shared with the Docker VM on macOS, e.g. Colima), target/ is ignored by git
+mkdir -p target
+TMP=$(mktemp -d "$PWD/target/smoke.XXXXXX")
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -33,7 +36,7 @@ docker run -d --name "$NAME" --platform "$PLATFORM" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --tmpfs /tmp --tmpfs /data:uid=10001,gid=10001 \
   -v "$TMP/remote.git:/remote.git:ro" \
-  -e REPO_URL=file:///remote.git -e FETCH_INTERVAL_SECS=0 \
+  -e REPO_URL=file:///remote.git -e FETCH_INTERVAL_SECS=0 -e RUST_LOG=git_preview=debug \
   -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
   -p 127.0.0.1::8080 "$IMAGE" >/dev/null
 PORT=$(docker port "$NAME" 8080/tcp | head -1 | sed 's/.*://')
