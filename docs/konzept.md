@@ -145,8 +145,10 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 
 - `src/` (Rust), Tests in `tests/` (End-to-End gegen ein `file://`-Remote) und als Einheitentests.
 - `Dockerfile` (Cross-Build auf der Build-Plattform, Laufzeit Debian slim mit `git`, ohne Root).
-- `.github/workflows/ci.yml` (fmt, clippy, test). Image-Workflow folgt; bis dahin baut und pusht der
-  Betreiber das Multi-Arch-Image lokal nach grünen Smokes (`scripts/image-lokal.sh`, `scripts/smoke.sh`).
+- `.github/workflows/ci.yml`: fmt, clippy, test; danach je Architektur ein Image-Bau auf einem
+  passenden Runner (amd64, arm64) mit Smoke-Test (`scripts/smoke.sh`), ohne Push. Der Push nach GHCR
+  (`:<kurzer sha>`, `:latest`, ein Multi-Arch-Manifest) läuft vorerst lokal nach grünen Smokes
+  (`scripts/image-lokal.sh`).
 - `compose.example.yaml` mit `example.com` als Platzhalter.
 
 ## 9. Reihenfolge danach
