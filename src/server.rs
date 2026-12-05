@@ -54,7 +54,7 @@ async fn no_index(mut res: Response) -> Response {
 
 async fn handle(State(app): State<Shared>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     if method != Method::GET && method != Method::HEAD {
-        return page(StatusCode::METHOD_NOT_ALLOWED);
+        return page(StatusCode::METHOD_NOT_ALLOWED, Msg::Unsupported, &app.cfg.ref_param);
     }
     let query = uri.query().unwrap_or("");
     let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
@@ -64,7 +64,7 @@ async fn handle(State(app): State<Shared>, method: Method, uri: Uri, headers: He
     let cookie = cookie_value(&headers, &app.cfg.cookie_name);
     let sha = match app.repo.stand_for(cookie.as_deref()).await {
         Ok(s) => s,
-        Err(e) => return error_page(e),
+        Err(e) => return error_page(e, &app.cfg.ref_param),
     };
     serve_file(&app, &sha, uri.path(), method == Method::HEAD).await
 }
@@ -72,7 +72,7 @@ async fn handle(State(app): State<Shared>, method: Method, uri: Uri, headers: He
 async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) -> Response {
     let input = match parse(value) {
         Ok(i) => i,
-        Err(_) => return page(StatusCode::BAD_REQUEST),
+        Err(_) => return page(StatusCode::BAD_REQUEST, Msg::InvalidRef, &app.cfg.ref_param),
     };
     let rest: Vec<&(String, String)> = pairs.iter().filter(|(k, _)| *k != app.cfg.ref_param).collect();
     // never redirect to another host (`//host`)
@@ -93,7 +93,7 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
         RefInput::Clear => format!("{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
         input => match app.repo.select(&input).await {
             Ok(sha) => format!("{name}={sha}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax"),
-            Err(e) => return error_page(e),
+            Err(e) => return error_page(e, &app.cfg.ref_param),
         },
     };
     let mut res = StatusCode::FOUND.into_response();
@@ -103,7 +103,7 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
         h.insert(header::SET_COOKIE, c);
         res
     } else {
-        page(StatusCode::BAD_REQUEST)
+        page(StatusCode::BAD_REQUEST, Msg::InvalidRef, &app.cfg.ref_param)
     }
 }
 
@@ -122,18 +122,18 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 async fn serve_file(app: &App, sha: &str, raw_path: &str, head: bool) -> Response {
     let root = app.repo.stand_dir(sha);
     let Some(file) = resolve_path(&root, &app.cfg.docroot_subdir, raw_path) else {
-        return page(StatusCode::NOT_FOUND);
+        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     };
     let file = if file.is_dir() { file.join("index.html") } else { file };
     // the canonical file must stay inside the stand (no symlink out of it)
     let (Ok(real), Ok(real_root)) = (std::fs::canonicalize(&file), std::fs::canonicalize(&root)) else {
-        return page(StatusCode::NOT_FOUND);
+        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     };
     if !real.starts_with(&real_root) || !real.is_file() {
-        return page(StatusCode::NOT_FOUND);
+        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     }
     let Ok(bytes) = tokio::fs::read(&real).await else {
-        return page(StatusCode::NOT_FOUND);
+        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     };
     let mime = mime_guess::from_path(&real).first_or_octet_stream();
     let ct = if mime.type_() == "text" {
@@ -172,22 +172,38 @@ fn resolve_path(root: &Path, docroot: &str, raw_path: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-fn error_page(e: Error) -> Response {
-    page(match e {
-        Error::NotFound => StatusCode::NOT_FOUND,
-        Error::Full | Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-    })
+fn error_page(e: Error, param: &str) -> Response {
+    match e {
+        Error::NotFound => page(StatusCode::NOT_FOUND, Msg::UnknownRef, param),
+        Error::Full | Error::Unavailable => page(StatusCode::SERVICE_UNAVAILABLE, Msg::Unavailable, param),
+    }
 }
 
-/// Fixed, neutral pages: never a path, a token or Git output.
-fn page(status: StatusCode) -> Response {
-    let text = match status {
-        StatusCode::BAD_REQUEST => "This is not a valid branch, pull request or commit.",
-        StatusCode::NOT_FOUND => "This preview or page does not exist.",
-        StatusCode::SERVICE_UNAVAILABLE => "This preview is not available right now. Please try again later.",
-        _ => "This request is not supported.",
+enum Msg {
+    InvalidRef,
+    UnknownRef,
+    MissingPage,
+    Unavailable,
+    Unsupported,
+}
+
+/// Fixed, neutral pages: never a path, a token or Git output. Each one names the way back.
+fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
+    let text = match msg {
+        Msg::InvalidRef => "This is not a valid branch, pull request or commit.",
+        Msg::UnknownRef => "This branch, pull request or commit does not exist (or is not reachable from a branch).",
+        Msg::MissingPage => "This page does not exist in the selected state.",
+        Msg::Unavailable => "This preview is not available right now. Please try again later.",
+        Msg::Unsupported => "This request is not supported.",
     };
-    let html =
-        format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Preview</title><p>{text}</p></html>");
+    // the parameter name comes from the configuration, keep it out of the markup anyway
+    let param: String = param
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Preview</title>\
+         <p>{text}</p><p>Back to the default state: <a href=\"/?{param}=-\">/?{param}=-</a></p></html>"
+    );
     (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }

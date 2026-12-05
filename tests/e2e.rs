@@ -335,6 +335,29 @@ async fn invalid_unknown_refs_and_paths_get_neutral_pages() {
             r.status()
         );
     }
+    // the pages say what is wrong and how to get back
+    let unknown = body(s.get("/?git=nope", None).await).await;
+    assert!(
+        unknown.contains("This branch, pull request or commit does not exist"),
+        "{unknown}"
+    );
+    assert!(unknown.contains("?git=-"), "{unknown}");
+    let invalid = body(s.get("/?git=-rf", None).await).await;
+    assert!(
+        invalid.contains("not a valid branch, pull request or commit"),
+        "{invalid}"
+    );
+    assert!(invalid.contains("?git=-"), "{invalid}");
+    let missing = body(s.get("/missing.html", None).await).await;
+    assert!(
+        missing.contains("This page does not exist in the selected state"),
+        "{missing}"
+    );
+    assert!(missing.contains("href=\"/?git=-\""), "{missing}");
+    assert!(
+        !missing.contains("branch, pull request or commit does not exist"),
+        "{missing}"
+    );
 }
 
 #[tokio::test]
