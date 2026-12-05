@@ -9,8 +9,8 @@ No banner, the preview looks like the real site.
 > Use it only for your own or trusted repositories and only behind a reverse proxy with login.
 
 Status: skeleton. Static files are served by the service itself; PHP, private repositories (token),
-webhook and status page follow. Open decisions: one `git worktree` per state vs. hard-linked
-directories, and one vs. two containers (`docs/konzept.md`, section 10).
+webhook and status page follow. Open questions to the project owner: one `git worktree` per state
+vs. hard-linked directories (A), and one vs. two containers (B); see `docs/konzept.md`, section 10.
 
 ## Run it
 
@@ -21,11 +21,13 @@ yourself from the `Dockerfile`:
 docker build -t ghcr.io/magicalwig34653/git-preview:latest .
 ```
 
-Then start it with [`compose.example.yaml`](compose.example.yaml) (copy it, set `REPO_URL`):
+Then copy [`compose.example.yaml`](compose.example.yaml) to `compose.yaml`, set `REPO_URL` to your
+repository and start it:
 
 ```sh
-docker network create proxy   # once; skip if your reverse proxy already has this network
-docker compose -f compose.example.yaml up -d
+cp compose.example.yaml compose.yaml   # then edit REPO_URL in compose.yaml
+docker network create proxy            # once; skip if your reverse proxy already has this network
+docker compose up -d                   # uses compose.yaml
 ```
 
 - The service listens on port 8080 **inside** the Docker network `proxy` and publishes no port on
@@ -35,6 +37,10 @@ docker compose -f compose.example.yaml up -d
   `http://localhost:8080/`. The cookie is marked `Secure`; Chrome and Firefox accept it on `localhost`.
 - Health check: `GET /_preview/health` returns `ok`.
 - Only public repositories for now; a token for private ones is planned (see `docs/konzept.md`).
+- Error pages (invalid or unknown branch/PR/commit, missing page, service busy) are short English
+  texts like the rest of the project; each one links `/?git=-` back to the default state.
+
+## Usage
 
 
 | URL | Meaning |

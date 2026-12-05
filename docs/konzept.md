@@ -64,10 +64,10 @@ Newsletter-Dienst): ein statisches Binary, ein schlankes Image ohne Root.
 
 **Auslieferung.** Im Grundgerüst liefert der Rust-Dienst die Dateien selbst aus (entspricht
 `RUNTIME=static`), mit MIME-Typ nach Dateiendung, `index.html` für Verzeichnisse, ohne Symlinks zu
-folgen, die aus dem Stand führen. Für PHP-Repos kommt in einem späteren Schritt der zweite Container
-`web` (nginx plus PHP-FPM, Volume nur lesend, kein Token) dazu; der Rust-Dienst bleibt dann der Teil,
-der Refs holt, Stände anlegt und das Cookie setzt, und führt nie Code aus dem Repo aus
-(Entscheidung 5 in Abschnitt 10, ein Image, zwei Container).
+folgen, die aus dem Stand führen. Für PHP-Repos ist ein zweiter Container `web` (nginx plus PHP-FPM,
+Volume nur lesend, kein Token) vorgeschlagen; der Rust-Dienst bliebe dann der Teil, der Refs holt,
+Stände anlegt und das Cookie setzt, und führte nie Code aus dem Repo aus. Ob es dazu kommt, ist
+Frage B in Abschnitt 10.
 
 **Abhängigkeiten.** `axum`, `tokio`, `serde`/`serde_json`, `mime_guess`, `form_urlencoded`,
 `tracing`. Für Tests `reqwest` und `tempfile`. Git selbst ist im Image enthalten (`git` aus Debian
@@ -94,7 +94,7 @@ Refs sowie die Grenzen. CI: GitHub Actions mit `cargo fmt --check`, `cargo clipp
 Beispielrepo mit großen Bildern), Dateiinhalte kommen erst, wenn ein Stand sie braucht. (2) Je Stand
 ein Verzeichnis `stands/<sha>/`. Gebaut ist derzeit ein `git worktree` je Stand. Die Alternative,
 Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher, ist noch nicht entschieden
-(Abschnitt 10, Punkt 4). Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
+(Abschnitt 10, Frage A). Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
 `DEFAULT_REF` bleibt immer.
 
 *Messung (Beispielrepo mit großen Bildern, 295 Commits, 63 MB je Stand, 20 Stände):* als Worktrees 1.247 MB (dicht) bzw. 751 MB
@@ -127,7 +127,7 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `ALLOWED_REFS` | leer | *später:* Regex gegen den Ref-Namen (z. B. `^(main\|feat/.*\|pr-[0-9]+)$`); ein Commit nur, wenn ein erlaubter Ref ihn enthält |
 | `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
 | `OVERLAY_DIR` | leer | *später:* nur lesend eingehängter Ordner, dessen Dateien beim Anlegen in jeden Stand kopiert werden (Konfigurationsdateien, die nicht im Repo liegen). Fremder Code im Stand kann sie lesen: nur Test-Zugangsdaten hineinlegen |
-| `RUNTIME` | `static` | *später:* `php` startet nginx und PHP-FPM im zweiten Container `web` (Abschnitt 10, Punkt 5); die PHP-Version kommt über den Image-Tag |
+| `RUNTIME` | `static` | *später:* `php` startet nginx und PHP-FPM im zweiten Container `web`, falls Frage B in Abschnitt 10 so entschieden wird; die PHP-Version kommt über den Image-Tag |
 
 ## 7. Sicherheit
 
@@ -156,24 +156,48 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 ## 9. Reihenfolge danach
 
 (1) Token für private Repos (`GIT_TOKEN_FILE`, Askpass-Helfer, Kanarien-Test). (2) Je nach
-Entscheidung zu Punkt 5: zweiter Container `web` mit nginx und PHP-FPM. (3) `ALLOWED_REFS`,
-Statusseite, Webhook (optional, Punkt 7), `OVERLAY_DIR`. (4) Je nach Entscheidung zu Punkt 4:
+Antwort auf Frage B: zweiter Container `web` mit nginx und PHP-FPM. (3) `ALLOWED_REFS`,
+Statusseite, Webhook (optional, Punkt 7), `OVERLAY_DIR`. (4) Je nach Antwort auf Frage A:
 Zusammenlegung gleicher Dateien über harte Links. (5) Image-Push aus GitHub Actions.
+
+<!--raw-typst #pagebreak()-->
 
 ## 10. Entscheidungen
 
-Ein Review mit acht Punkten wurde am 05.12.2026 angenommen. Danach gilt:
+Ein Review mit acht Punkten wurde am 05.12.2026 angenommen. Die Punkte 1 bis 3 und 6 bis 8 gelten
+damit wie empfohlen. Bei den Punkten 4 und 5 widerspricht der danach erteilte Bauauftrag („je Stand
+ein Worktree“, Grundgerüst als ein Dienst) der Empfehlung des Reviews. Welcher Stand gilt, ist
+deshalb **nicht entschieden**, sondern als Frage an den Projektinhaber gestellt (unter der Tabelle).
+Gebaut ist bis zur Antwort der Stand des Bauauftrags.
 
 | # | Punkt | Stand | Festlegung |
 |---|---|---|---|
 | 1 | Name | entschieden | `git-preview`, passt zu `?git=`. |
 | 2 | Alter Entwurf für einen Vorschau-Server im Repo einer Anwendung | entschieden | Wird geschlossen; dieses Projekt ersetzt ihn. Betrifft nicht dieses Repo. |
 | 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Kein zusätzliches Aufräumen des Klons. |
-| 4 | `git worktree` oder Verzeichnisse aus harten Links | **offen** | Gebaut ist `git worktree` je Stand. Das Review empfahl harte Links (gleiche Dateien nur einmal auf der Platte, 20 Stände 186 bis 299 MB statt 751 bis 1.247 MB). Bis zur Entscheidung bleibt der Worktree; ein Wechsel betrifft nur die Funktion, die einen Stand anlegt. |
-| 5 | Ein oder zwei Container | **offen** | Gebaut ist ein Container, der die Dateien selbst ausliefert (nur statische Repos, kein Token). Das Review empfahl zwei Container aus einem Image: ein Dienst mit Token, der nie Repo-Code ausführt, und `web` (nginx, PHP-FPM) ohne Token mit nur lesendem Volume. Spätestens mit PHP oder Token wird das nötig. |
+| 4 | `git worktree` oder Verzeichnisse aus harten Links | **Frage A** | Review-Empfehlung: harte Links. Bauauftrag und gebaut: `git worktree` je Stand. |
+| 5 | Ein oder zwei Container | **Frage B** | Review-Empfehlung: zwei Container aus einem Image. Gebaut: ein Dienst, der statische Dateien selbst ausliefert. |
 | 6 | `OVERLAY_DIR` | entschieden | Bleibt als Einstellung (Abschnitt 6), noch nicht gebaut. |
 | 7 | Geschlossene PRs | entschieden | Anfangs ohne Webhook: Ein geschlossener PR verschwindet nach `CLEANUP_DAYS` ohne Aufruf oder früher über die Grenzen. Der Webhook bleibt als Option. |
 | 8 | Anwendungen, die Zugangsdaten eines Live-Systems bräuchten (z. B. Formulare) | entschieden | Sache des Betreibers: Er legt eigene Konfigurationsdateien über `OVERLAY_DIR` ein, nur für eigene Branches. Das Projekt selbst bringt keine Zugangsdaten mit. |
+
+**Frage A (Punkt 4): Wie entsteht ein Stand auf der Platte?**
+
+- *Empfehlung:* Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher. Gleiche Dateien
+  liegen nur einmal da: 20 Stände brauchen gemessen 186 bis 299 MB statt 751 bis 1.247 MB. Nachteil:
+  mehr eigener Code, Dateien in den Ständen müssen schreibgeschützt sein.
+- *Andere Möglichkeit:* `git worktree` je Stand, so wie gebaut. Einfach und von Git verwaltet, aber
+  jeder Stand belegt seinen vollen Platz; `MAX_DISK_MB` begrenzt das.
+- Ein Wechsel betrifft nur die Funktion, die einen Stand anlegt (`Repo::ensure_stand`).
+
+**Frage B (Punkt 5): Ein oder zwei Container?**
+
+- *Empfehlung:* zwei Container aus einem Image, sobald PHP oder ein Token für private Repos dazukommt:
+  ein Dienst, der das Token kennt, Refs holt und Stände anlegt, aber nie Code aus dem Repo ausführt,
+  und `web` (nginx, PHP-FPM) ohne Token mit nur lesendem Volume. Bis dahin reicht der gebaute eine
+  Dienst, weil er weder ein Token kennt noch Code ausführt.
+- *Andere Möglichkeit:* dauerhaft ein Container. Einfacher im Betrieb, aber Code aus einem PR könnte
+  dann an das Token kommen.
 
 Außerdem offen: Das Image `ghcr.io/magicalwig34653/git-preview` ist derzeit **privat**. Bis es
 öffentlich ist, baut man es selbst aus dem `Dockerfile` (README, Abschnitt „Run it“).
