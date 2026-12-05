@@ -59,5 +59,7 @@ cookie=$(echo "$hdr" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(preview_ref=[
 [ -n "$cookie" ] || fail "cookie"
 curl -fsS -H "Cookie: $cookie" "$BASE/" | grep -q 'smoke feat' || fail "selected stand"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?git=..%2Fx")" = 400 ] || fail "invalid ref"
-docker exec "$NAME" sh -c 'test -f /data/stands/*/.git' || fail "worktree"
+# main and feat/smoke: two stands, each a git worktree
+docker exec "$NAME" sh -c 'n=0; for f in /data/stands/*/.git; do [ -f "$f" ] && n=$((n+1)); done; [ "$n" -eq 2 ]' ||
+  fail "worktree per stand"
 log "SMOKE OK $PLATFORM"
