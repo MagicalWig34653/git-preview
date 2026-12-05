@@ -8,10 +8,34 @@ No banner, the preview looks like the real site.
 > **Warning:** whoever can push a branch or open a pull request decides what this service serves.
 > Use it only for your own or trusted repositories and only behind a reverse proxy with login.
 
-Status: skeleton. Static files are served by the service itself; PHP (nginx + PHP-FPM in a second
-container), private repositories (token), webhook and status page follow. See `docs/konzept.md`.
+Status: skeleton. Static files are served by the service itself; PHP, private repositories (token),
+webhook and status page follow. Open decisions: one `git worktree` per state vs. hard-linked
+directories, and one vs. two containers (`docs/konzept.md`, section 10).
 
-## Usage
+## Run it
+
+The image `ghcr.io/magicalwig34653/git-preview` is **private for now**. Until it is public, build it
+yourself from the `Dockerfile`:
+
+```sh
+docker build -t ghcr.io/magicalwig34653/git-preview:latest .
+```
+
+Then start it with [`compose.example.yaml`](compose.example.yaml) (copy it, set `REPO_URL`):
+
+```sh
+docker network create proxy   # once; skip if your reverse proxy already has this network
+docker compose -f compose.example.yaml up -d
+```
+
+- The service listens on port 8080 **inside** the Docker network `proxy` and publishes no port on
+  the host on purpose. Your reverse proxy (TLS and login) joins the same network and forwards
+  `https://git-preview.example.com` to `http://git-preview:8080`.
+- Only for a quick local test without a proxy: add `ports: ["127.0.0.1:8080:8080"]` and open
+  `http://localhost:8080/`. The cookie is marked `Secure`; Chrome and Firefox accept it on `localhost`.
+- Health check: `GET /_preview/health` returns `ok`.
+- Only public repositories for now; a token for private ones is planned (see `docs/konzept.md`).
+
 
 | URL | Meaning |
 |---|---|
@@ -19,7 +43,7 @@ container), private repositories (token), webhook and status page follow. See `d
 | `?git=9f8e7d6` | commit, 7 to 40 hex chars, must be reachable from a branch or PR |
 | `?git=feat%2Fmenu` | branch `feat/menu` |
 | `?git=branch:abc1234` | branch whose name looks like a commit |
-| `?git=-` | clear the cookie |
+| `?git=-` | clear the cookie, back to `DEFAULT_REF` (every error page links it) |
 | no parameter, no cookie | `DEFAULT_REF` |
 
 The cookie holds the full commit id, so a link shows a fixed state. After a new push, open `?git=…` again.

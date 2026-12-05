@@ -1,8 +1,8 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 5 vom 05.12.2026: Fassung 4 des Konzepts, Abschnitt Technik auf **Rust** umgestellt
-(Vorgabe 05.12.: „in Rust statt Go“). Lizenz MIT.
+Fassung 5, Stand 05.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
 
@@ -92,13 +92,12 @@ Refs sowie die Grenzen. CI: GitHub Actions mit `cargo fmt --check`, `cargo clipp
 
 (1) *Ein* Klon, bare und blobless: die Historie liegt einmal da (gemessen 0,6 MB statt 176 MB für ein
 Beispielrepo mit großen Bildern), Dateiinhalte kommen erst, wenn ein Stand sie braucht. (2) Je Stand
-ein Verzeichnis `stands/<sha>/` als `git worktree` (Auftrag 05.12.: „Worktree je Stand“; Fassung 4
-empfahl stattdessen Verzeichnisse aus harten Links, siehe Abschnitt 10 Punkt 4). Das Anlegen ist in
-einer Funktion gekapselt; die Zusammenlegung gleicher Dateien über harte Links ist ein eigener,
-späterer Schritt. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
+ein Verzeichnis `stands/<sha>/`. Gebaut ist derzeit ein `git worktree` je Stand. Die Alternative,
+Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher, ist noch nicht entschieden
+(Abschnitt 10, Punkt 4). Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
 `DEFAULT_REF` bleibt immer.
 
-*Messung (Fassung 4, Beispielrepo, 20 Stände):* als Worktrees 1.247 MB (dicht) bzw. 751 MB
+*Messung (Beispielrepo mit großen Bildern, 295 Commits, 63 MB je Stand, 20 Stände):* als Worktrees 1.247 MB (dicht) bzw. 751 MB
 (gestreut) an Dateien, mit harten Links 186 bis 299 MB samt Klon. `MAX_DISK_MB` begrenzt in jedem
 Fall; Vorgabe 2048 MB.
 
@@ -107,7 +106,7 @@ seit `CLEANUP_DAYS` Tagen nicht aufgerufen wurde, wenn mehr als `MAX_REFS` Stän
 längsten nicht aufgerufene zuerst) und wenn `MAX_DISK_MB` für `/data` überschritten ist (gleiche
 Reihenfolge, bis die Grenze wieder eingehalten wird). Passt ein neuer Stand nicht unter
 `MAX_DISK_MB`, wird er wieder entfernt und abgelehnt (neutrale Seite, 503). Geschlossene PRs
-verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10 Punkt 7).
+verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 
 ## 6. Konfiguration: nur ENV
 
@@ -125,7 +124,10 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10 Punkt 7).
 | `MAX_DISK_MB` | `2048` | Obergrenze für `/data` (Klon und Stände) |
 | `FETCH_INTERVAL_SECS` | `30` | Refs höchstens so oft vom Remote holen |
 | `GIT_TOKEN_FILE` / `GIT_TOKEN` | leer | *später:* Token für private Repos über einen `GIT_ASKPASS`-Helfer, nie in der Remote-URL |
-| `ALLOWED_REFS`, `WEBHOOK_SECRET`, `OVERLAY_DIR`, `RUNTIME` | leer | *später*, wie in Fassung 4 beschrieben |
+| `ALLOWED_REFS` | leer | *später:* Regex gegen den Ref-Namen (z. B. `^(main\|feat/.*\|pr-[0-9]+)$`); ein Commit nur, wenn ein erlaubter Ref ihn enthält |
+| `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
+| `OVERLAY_DIR` | leer | *später:* nur lesend eingehängter Ordner, dessen Dateien beim Anlegen in jeden Stand kopiert werden (Konfigurationsdateien, die nicht im Repo liegen). Fremder Code im Stand kann sie lesen: nur Test-Zugangsdaten hineinlegen |
+| `RUNTIME` | `static` | *später:* `php` startet nginx und PHP-FPM im zweiten Container `web` (Abschnitt 10, Punkt 5); die PHP-Version kommt über den Image-Tag |
 
 ## 7. Sicherheit
 
@@ -137,7 +139,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Ref-Eingabe | Erlaubt sind nur `^pr-[0-9]{1,7}$`, `^[0-9a-f]{7,40}$`, `branch:<name>` und Branch-Namen nach den Regeln von `git check-ref-format` (≤ 100 Zeichen, ohne `..`, `@{`, `//`, Steuerzeichen, Leerzeichen, `~^:?*[\`, führenden Bindestrich, `.lock`-Ende). Danach nur, was es als Remote-Ref gibt. Verzeichnisname ist immer die Commit-ID aus Git, nie die Eingabe. Git nur als Argumentliste mit `--end-of-options`, ohne Shell. |
 | Cookie | Nur `^[0-9a-f]{40}$` wird angenommen, sonst gilt `DEFAULT_REF`. |
 | Pfade | Kein `..` in der Anfrage; die aufgelöste Datei muss im Stand liegen (kanonischer Pfad), Symlinks aus dem Stand heraus werden nicht ausgeliefert. |
-| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. |
+| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Suchmaschinen, Cache | `X-Robots-Tag: noindex, nofollow`, `/robots.txt` mit `Disallow: /`, `Cache-Control: no-store`. |
 
@@ -153,13 +155,25 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 
 ## 9. Reihenfolge danach
 
-(1) Token für private Repos (`GIT_TOKEN_FILE`, Askpass-Helfer, Kanarien-Test). (2) Zweiter Container
-`web` mit nginx und PHP-FPM. (3) `ALLOWED_REFS`, Statusseite, Webhook. (4) Zusammenlegung gleicher
-Dateien (harte Links), falls Lino Punkt 4 so bestätigt. (5) Image-Workflow in GitHub Actions.
+(1) Token für private Repos (`GIT_TOKEN_FILE`, Askpass-Helfer, Kanarien-Test). (2) Je nach
+Entscheidung zu Punkt 5: zweiter Container `web` mit nginx und PHP-FPM. (3) `ALLOWED_REFS`,
+Statusseite, Webhook (optional, Punkt 7), `OVERLAY_DIR`. (4) Je nach Entscheidung zu Punkt 4:
+Zusammenlegung gleicher Dateien über harte Links. (5) Image-Push aus GitHub Actions.
 
-## 10. Entscheidungen aus dem Review der Fassung 4
+## 10. Entscheidungen
 
-Das Review zu Fassung 4 ist am 05.12. um 17:11 angenommen worden. Danach gilt: Name `git-preview`;
-öffentliches Repo; Technik in Rust statt Go (Lino 05.12. ~17:10). Punkt 4 (Worktree oder harte Links)
-und Punkt 5 (ein oder zwei Container) sind im Grundgerüst so umgesetzt, dass beide Wege offen bleiben;
-die Rückfrage dazu steht in `docs/entscheidungen.md`.
+Ein Review mit acht Punkten wurde am 05.12.2026 angenommen. Danach gilt:
+
+| # | Punkt | Stand | Festlegung |
+|---|---|---|---|
+| 1 | Name | entschieden | `git-preview`, passt zu `?git=`. |
+| 2 | Alter Entwurf für einen Vorschau-Server im Repo einer Anwendung | entschieden | Wird geschlossen; dieses Projekt ersetzt ihn. Betrifft nicht dieses Repo. |
+| 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Kein zusätzliches Aufräumen des Klons. |
+| 4 | `git worktree` oder Verzeichnisse aus harten Links | **offen** | Gebaut ist `git worktree` je Stand. Das Review empfahl harte Links (gleiche Dateien nur einmal auf der Platte, 20 Stände 186 bis 299 MB statt 751 bis 1.247 MB). Bis zur Entscheidung bleibt der Worktree; ein Wechsel betrifft nur die Funktion, die einen Stand anlegt. |
+| 5 | Ein oder zwei Container | **offen** | Gebaut ist ein Container, der die Dateien selbst ausliefert (nur statische Repos, kein Token). Das Review empfahl zwei Container aus einem Image: ein Dienst mit Token, der nie Repo-Code ausführt, und `web` (nginx, PHP-FPM) ohne Token mit nur lesendem Volume. Spätestens mit PHP oder Token wird das nötig. |
+| 6 | `OVERLAY_DIR` | entschieden | Bleibt als Einstellung (Abschnitt 6), noch nicht gebaut. |
+| 7 | Geschlossene PRs | entschieden | Anfangs ohne Webhook: Ein geschlossener PR verschwindet nach `CLEANUP_DAYS` ohne Aufruf oder früher über die Grenzen. Der Webhook bleibt als Option. |
+| 8 | Anwendungen, die Zugangsdaten eines Live-Systems bräuchten (z. B. Formulare) | entschieden | Sache des Betreibers: Er legt eigene Konfigurationsdateien über `OVERLAY_DIR` ein, nur für eigene Branches. Das Projekt selbst bringt keine Zugangsdaten mit. |
+
+Außerdem offen: Das Image `ghcr.io/magicalwig34653/git-preview` ist derzeit **privat**. Bis es
+öffentlich ist, baut man es selbst aus dem `Dockerfile` (README, Abschnitt „Run it“).
