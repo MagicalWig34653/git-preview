@@ -25,6 +25,9 @@ g -C "$TMP/work" checkout -q -b feat/smoke
 echo '<h1>smoke feat</h1>' > "$TMP/work/index.html"
 g -C "$TMP/work" commit -q -am feat
 g -C "$TMP/work" push -q "$TMP/remote.git" main feat/smoke
+# the remote belongs to another uid than the container user; for file:// Git drops GIT_CONFIG_*
+# before upload-pack, so safe.directory must come from a global config file
+printf '[safe]\n\tdirectory = *\n' > "$TMP/gitconfig"
 chmod -R a+rX "$TMP"
 
 arch=$(docker image inspect --platform "$PLATFORM" "$IMAGE" --format '{{.Architecture}}' 2>/dev/null ||
@@ -37,7 +40,7 @@ docker run -d --name "$NAME" --platform "$PLATFORM" \
   --tmpfs /tmp --tmpfs /data:uid=10001,gid=10001 \
   -v "$TMP/remote.git:/remote.git:ro" \
   -e REPO_URL=file:///remote.git -e FETCH_INTERVAL_SECS=0 -e RUST_LOG=git_preview=debug \
-  -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+  -v "$TMP/gitconfig:/smoke-gitconfig:ro" -e GIT_CONFIG_GLOBAL=/smoke-gitconfig \
   -p 127.0.0.1::8080 "$IMAGE" >/dev/null
 PORT=$(docker port "$NAME" 8080/tcp | head -1 | sed 's/.*://')
 BASE="http://127.0.0.1:$PORT"
