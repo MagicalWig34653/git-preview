@@ -3,3 +3,5 @@ target
 docs
 tests
 scripts
+git_token
+compose.yaml

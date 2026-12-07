@@ -4,6 +4,7 @@
 use crate::config::Config;
 use crate::refs::{RefInput, is_full_sha};
 use crate::state::{StandInfo, State, eviction_order, expired};
+use crate::token;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as SyncMutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,14 @@ pub struct Repo {
     /// serialises all writing Git work (fetch, worktree add/remove)
     git_lock: Mutex<Fetch>,
     state: SyncMutex<State>,
+    auth: Option<Auth>,
+}
+
+/// How Git gets the token: this program as `GIT_ASKPASS`, see [`crate::token`].
+struct Auth {
+    askpass: PathBuf,
+    token_file: PathBuf,
+    origin: String,
 }
 
 #[derive(Default)]
@@ -46,6 +55,17 @@ pub fn now() -> u64 {
 impl Repo {
     /// Creates the data layout and the bare, blobless repository (no network access).
     pub async fn open(cfg: Config) -> Result<Repo, String> {
+        let auth = match &cfg.git_token_file {
+            Some(file) => {
+                token::read(file)?;
+                Some(Auth {
+                    askpass: std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?,
+                    token_file: std::path::absolute(file).map_err(|e| format!("GIT_TOKEN_FILE: {e}"))?,
+                    origin: token::origin(&cfg.repo_url).ok_or("GIT_TOKEN_FILE needs an https REPO_URL")?,
+                })
+            }
+            None => None,
+        };
         let git_dir = cfg.data_dir.join("repo.git");
         let stands_dir = cfg.data_dir.join("stands");
         let state_file = cfg.data_dir.join("state.json");
@@ -62,6 +82,7 @@ impl Repo {
             state_file,
             git_lock: Mutex::new(Fetch::default()),
             state: SyncMutex::new(state),
+            auth,
             cfg,
         };
         if !repo.git_dir.join("HEAD").exists() {
@@ -74,7 +95,7 @@ impl Repo {
 
     async fn init_bare(&self) -> Result<(), Error> {
         let dir = self.git_dir.to_string_lossy().into_owned();
-        git(None, &["init", "--quiet", "--bare", &dir]).await?;
+        git(None, None, &["init", "--quiet", "--bare", &dir]).await?;
         let url = self.cfg.repo_url.as_str();
         for args in [
             &["config", "core.repositoryformatversion", "1"][..],
@@ -339,19 +360,30 @@ impl Repo {
     }
 
     async fn git(&self, args: &[&str]) -> Result<String, Error> {
-        git(Some(&self.git_dir), args).await
+        git(Some(&self.git_dir), self.auth.as_ref(), args).await
     }
 }
 
-async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
+async fn git(dir: Option<&Path>, auth: Option<&Auth>, args: &[&str]) -> Result<String, Error> {
     let mut cmd = Command::new("git");
+    cmd.env("GIT_ASKPASS", "/bin/false");
+    if let Some(a) = auth {
+        // no credential helper may store the token, no redirect may carry it elsewhere, and no
+        // trace setting of the environment may print the request headers
+        cmd.args(["-c", "credential.helper=", "-c", "http.followRedirects=false"])
+            .env("GIT_ASKPASS", &a.askpass)
+            .env("GIT_TOKEN_FILE", &a.token_file)
+            .env(token::ORIGIN_VAR, &a.origin)
+            .env_remove("GIT_TRACE_CURL")
+            .env_remove("GIT_CURL_VERBOSE")
+            .env_remove("GIT_TRACE_REDACT");
+    }
     if let Some(d) = dir {
         cmd.arg("--git-dir").arg(d);
     }
     let out = cmd
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -361,7 +393,7 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
             Error::Unavailable
         })?;
     if !out.status.success() {
-        // stderr goes only to the operator log, never to a page; REPO_URL holds no credentials
+        // stderr goes only to the operator log, never to a page; REPO_URL holds no credentials (checked at startup)
         let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(400).collect();
         let cmd = args.first().copied().unwrap_or("");
         if err.is_empty() {

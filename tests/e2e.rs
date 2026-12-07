@@ -106,10 +106,19 @@ impl Remote {
     }
 }
 
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 struct Server {
     child: Child,
     base: String,
     data: TempDir,
+    logs: TempDir,
     client: Client,
 }
 
@@ -122,20 +131,22 @@ impl Drop for Server {
 
 impl Server {
     async fn start(remote: &Remote, extra: &[(&str, &str)]) -> Server {
+        Server::start_url(&remote.url, extra).await
+    }
+
+    async fn start_url(url: &str, extra: &[(&str, &str)]) -> Server {
         let data = TempDir::new().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let logs = TempDir::new().unwrap();
+        let log = std::fs::File::create(logs.path().join("server.log")).unwrap();
+        let port = free_port();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-preview"));
-        cmd.env("REPO_URL", &remote.url)
+        cmd.env("REPO_URL", url)
             .env("DATA_DIR", data.path())
             .env("LISTEN", format!("127.0.0.1:{port}"))
             .env("FETCH_INTERVAL_SECS", "0")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -156,6 +167,7 @@ impl Server {
             child,
             base,
             data,
+            logs,
             client,
         }
     }
@@ -175,6 +187,11 @@ impl Server {
         assert_eq!(r.headers()[LOCATION], "/");
         let sc = r.headers()[SET_COOKIE].to_str().unwrap().to_string();
         sc.split(';').next().unwrap().to_string()
+    }
+
+    /// Everything the process wrote to stdout and stderr.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.logs.path().join("server.log")).unwrap()
     }
 
     fn stands(&self) -> Vec<String> {
@@ -419,4 +436,447 @@ async fn max_disk_rejects_stand_that_does_not_fit() {
     assert!(r.headers().get(SET_COOKIE).is_none());
     assert!(!s.stands().contains(&remote.big), "rejected stand removed");
     assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Private repository: a real smart-HTTP remote (`git http-backend`) behind Basic auth.
+
+const TOKEN: &str = "canary-token-3f9c1d7a5b2e4c60";
+
+fn basic(user: &str, pass: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+    )
+}
+
+/// Serves the bare repository of `remote` over HTTP; only `x-access-token:<TOKEN>` is let in.
+/// Returns the clone URL.
+async fn private_http(remote: &Remote) -> String {
+    use axum::body::{Body, Bytes};
+    use axum::http::{HeaderMap, Method, Response, Uri};
+    use tokio::io::AsyncWriteExt;
+
+    let root = PathBuf::from(remote.url.strip_prefix("file://").unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+        let root = root.clone();
+        async move {
+            let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if header("authorization") != basic("x-access-token", TOKEN) {
+                return Response::builder()
+                    .status(401)
+                    .header("www-authenticate", "Basic realm=\"git\"")
+                    .body(Body::from("login required"))
+                    .unwrap();
+            }
+            let mut child = tokio::process::Command::new("git")
+                .arg("http-backend")
+                .env("GIT_PROJECT_ROOT", &root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("PATH_INFO", uri.path())
+                .env("QUERY_STRING", uri.query().unwrap_or(""))
+                .env("REQUEST_METHOD", method.as_str())
+                .env("CONTENT_TYPE", header("content-type"))
+                .env("CONTENT_LENGTH", body.len().to_string())
+                .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                .env("GIT_PROTOCOL", header("git-protocol"))
+                .env("REMOTE_USER", "x-access-token")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let writer = tokio::spawn(async move { stdin.write_all(&body).await });
+            let out = child.wait_with_output().await.unwrap().stdout;
+            let _ = writer.await;
+            let split = out.windows(4).position(|w| w == b"\r\n\r\n").expect("CGI headers");
+            let mut res = Response::builder().status(200);
+            for line in String::from_utf8_lossy(&out[..split]).lines() {
+                let (k, v) = line.split_once(": ").unwrap();
+                if k.eq_ignore_ascii_case("status") {
+                    res = res.status(v[..3].parse::<u16>().unwrap());
+                } else {
+                    res = res.header(k, v);
+                }
+            }
+            res.body(Body::from(out[split + 4..].to_vec())).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/remote.git")
+}
+
+fn token_file(content: &str) -> (TempDir, String) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("git_token");
+    std::fs::write(&path, content).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    (dir, path)
+}
+
+fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let m = e.path().symlink_metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else if m.is_file()
+                && std::fs::read(e.path())
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes())
+            {
+                found.push(e.path());
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn private_repo_is_served_with_token_file_and_token_stays_out_of_log_data_and_pages() {
+    let remote = Remote::new();
+    let url = private_http(&remote).await;
+    let (_t, file) = token_file(&format!("{TOKEN}\n"));
+    let s = Server::start_url(&url, &[("GIT_TOKEN_FILE", &file), ("RUST_LOG", "trace")]).await;
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+    // the branch needs a second, lazy (blobless) fetch of its file contents: also authenticated
+    let feat = s.select("feat%2Fmenu").await;
+    assert!(body(s.get("/", Some(&feat)).await).await.contains("feat menu"));
+
+    let mut pages = String::new();
+    for p in ["/?git=nope", "/?git=-rf", "/missing.html"] {
+        pages += &body(s.get(p, None).await).await;
+    }
+    let encoded = basic("x-access-token", TOKEN);
+    for needle in [TOKEN, &encoded["Basic ".len()..]] {
+        assert!(!pages.contains(needle), "token in a page");
+        assert!(!s.log().contains(needle), "token in the log");
+        let found = files_containing(s.data.path(), needle);
+        assert!(found.is_empty(), "token on disk: {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn private_repo_without_or_with_wrong_token_gives_neutral_503() {
+    let remote = Remote::new();
+    let url = private_http(&remote).await;
+    let (_t, wrong) = token_file("wrong-token-0badc0de");
+    for extra in [vec![], vec![("GIT_TOKEN_FILE", wrong.as_str())]] {
+        let s = Server::start_url(&url, &extra).await;
+        for p in ["/", "/?git=feat%2Fmenu"] {
+            let r = s.get(p, None).await;
+            assert!(
+                r.status() == StatusCode::SERVICE_UNAVAILABLE || r.status() == StatusCode::NOT_FOUND,
+                "{p}: {}",
+                r.status()
+            );
+            let b = body(r).await;
+            assert!(
+                !b.contains("wrong-token") && !b.contains("127.0.0.1") && !b.contains("fatal"),
+                "{b}"
+            );
+        }
+        assert!(!s.log().contains("wrong-token"), "token in the log");
+        assert!(s.stands().is_empty());
+    }
+}
+
+/// Runs the binary to its end; returns (success, stdout + stderr).
+fn run_once(args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let data = TempDir::new().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-preview"));
+    cmd.args(args)
+        .env("DATA_DIR", data.path())
+        .env("LISTEN", format!("127.0.0.1:{}", free_port()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (true, "still running after 10 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+#[test]
+fn startup_rejects_unsafe_token_settings_without_printing_secrets() {
+    let (_t, file) = token_file(TOKEN);
+    let (_e, empty) = token_file("\n");
+    let https = "https://example.com/site.git";
+    for (env, want) in [
+        (
+            vec![("REPO_URL", "https://user:hunter2@example.com/site.git")],
+            "must not contain credentials",
+        ),
+        (
+            vec![
+                ("REPO_URL", "http://example.com/site.git"),
+                ("GIT_TOKEN_FILE", file.as_str()),
+            ],
+            "https",
+        ),
+        (
+            vec![("REPO_URL", https), ("GIT_TOKEN_FILE", "/nonexistent/token")],
+            "GIT_TOKEN_FILE",
+        ),
+        (
+            vec![("REPO_URL", https), ("GIT_TOKEN_FILE", empty.as_str())],
+            "GIT_TOKEN_FILE",
+        ),
+    ] {
+        let (ok, out) = run_once(&[], &env);
+        assert!(!ok && out.contains(want), "{env:?}: {out}");
+        assert!(!out.contains("hunter2") && !out.contains(TOKEN), "{out}");
+    }
+}
+
+#[test]
+fn askpass_gives_the_token_only_to_the_origin_of_repo_url() {
+    let (_t, file) = token_file(&format!("{TOKEN}\n"));
+    let env = [
+        ("GIT_PREVIEW_ASKPASS_ORIGIN", "https://example.com"),
+        ("GIT_TOKEN_FILE", file.as_str()),
+    ];
+    let (ok, out) = run_once(&["Username for 'https://example.com': "], &env);
+    assert!(ok && out == "x-access-token\n", "{out:?}");
+    let (ok, out) = run_once(&["Password for 'https://x-access-token@example.com': "], &env);
+    assert!(ok && out == format!("{TOKEN}\n"), "{out:?}");
+    for prompt in [
+        "Password for 'https://x-access-token@evil.example.com': ",
+        "Password for 'https://example.com.evil.example.com': ",
+        "Password for 'http://x-access-token@example.com': ",
+        "Password for 'https://example.com@evil.example.com': ",
+        "Enter passphrase: ",
+    ] {
+        let (ok, out) = run_once(&[prompt], &env);
+        assert!(!ok && !out.contains(TOKEN), "{prompt}: {out}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PHP: a real php-fpm process, spoken to over FastCGI.
+
+struct PhpFpm {
+    child: Child,
+    addr: String,
+    _tmp: TempDir,
+}
+
+impl Drop for PhpFpm {
+    fn drop(&mut self) {
+        // TERM (not KILL) so the master takes its workers with it; only our own PID
+        let _ = Command::new("kill").arg(self.child.id().to_string()).status();
+        let _ = self.child.wait();
+    }
+}
+
+fn php_fpm_binary() -> PathBuf {
+    if let Some(p) = std::env::var_os("PHP_FPM_BIN") {
+        return p.into();
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':')
+        .chain(["/usr/sbin", "/opt/homebrew/sbin", "/usr/local/sbin"])
+        .flat_map(|d| {
+            ["php-fpm", "php-fpm8.4", "php-fpm8.3", "php-fpm8.2"]
+                .iter()
+                .map(move |n| Path::new(d).join(n))
+        })
+        .find(|p| p.is_file())
+        .expect("these tests need php-fpm (or PHP_FPM_BIN)")
+}
+
+impl PhpFpm {
+    fn start() -> PhpFpm {
+        let tmp = TempDir::new().unwrap();
+        let addr = format!("127.0.0.1:{}", free_port());
+        let conf = tmp.path().join("fpm.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "[global]\nerror_log = {}\ndaemonize = no\n[www]\nlisten = {addr}\npm = static\npm.max_children = 2\n",
+                tmp.path().join("fpm.log").display()
+            ),
+        )
+        .unwrap();
+        let child = Command::new(php_fpm_binary())
+            .arg("--nodaemonize")
+            .arg("--fpm-config")
+            .arg(&conf)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start php-fpm");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(&addr).is_err() {
+            assert!(Instant::now() < deadline, "php-fpm did not come up");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        PhpFpm { child, addr, _tmp: tmp }
+    }
+}
+
+const ECHO_PHP: &[u8] = br#"<?php
+header('X-App: yes');
+header('Set-Cookie: a=1');
+header('Set-Cookie: b=2', false);
+http_response_code(201);
+echo 'marker-source ', $_SERVER['REQUEST_METHOD'], ' q=', $_GET['q'] ?? '', ' p=', $_POST['name'] ?? '',
+    ' auth=', $_SERVER['HTTP_AUTHORIZATION'] ?? 'none', ' proxy=', $_SERVER['HTTP_PROXY'] ?? 'none',
+    ' token=', getenv('GIT_TOKEN_FILE') ?: 'none';
+"#;
+
+/// `Remote::new()` plus PHP files on main and feat/menu and symlinks that try to get out.
+fn php_remote(outside: &str) -> Remote {
+    let remote = Remote::new();
+    let work = &remote.work;
+    git(work, &["checkout", "-q", "main"]);
+    write(work, "index.php", b"<?php echo 'php main ', 6 * 7;");
+    write(work, "echo.php", ECHO_PHP);
+    write(work, "go.php", b"<?php header('Location: /echo.php');");
+    write(work, "lib.phtml", b"<?php /* marker-source */");
+    write(work, "upper.PHP", b"<?php /* marker-source */");
+    write(work, "only/index.html", b"<p>static index</p>");
+    std::os::unix::fs::symlink("echo.php", work.join("source.txt")).unwrap();
+    std::os::unix::fs::symlink(outside, work.join("leak.txt")).unwrap();
+    std::os::unix::fs::symlink(outside, work.join("leak.php")).unwrap();
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", "php main"]);
+    git(work, &["checkout", "-q", "feat/menu"]);
+    write(work, "index.php", b"<?php echo 'php feat ', 6 * 7;");
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", "php feat"]);
+    git(work, &["push", "-q", "origin", "main", "feat/menu"]);
+    remote
+}
+
+#[tokio::test]
+async fn private_php_repo_runs_php_of_main_and_of_a_branch() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let url = private_http(&remote).await;
+    let fpm = PhpFpm::start();
+    let s = Server::start_url(&url, &[("GIT_TOKEN_FILE", &file), ("PHP_FPM", &fpm.addr)]).await;
+
+    let r = s.get("/", None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["x-robots-tag"], "noindex, nofollow");
+    assert_eq!(body(r).await, "php main 42");
+    let feat = s.select("feat%2Fmenu").await;
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "php feat 42");
+    // static files and a directory with index.html only keep working
+    assert_eq!(body(s.get("/style.css", None).await).await, "body{}");
+    assert_eq!(body(s.get("/only/", None).await).await, "<p>static index</p>");
+}
+
+#[tokio::test]
+async fn php_gets_method_query_body_and_returns_status_and_headers() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let fpm = PhpFpm::start();
+    let s = Server::start(&remote, &[("PHP_FPM", &fpm.addr)]).await;
+
+    let r = s
+        .client
+        .post(format!("{}/echo.php?q=x%20y", s.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("authorization", basic("viewer", "login-password"))
+        .header("proxy", "http://evil.example.com")
+        .body("name=Ada")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(r.headers()["x-app"], "yes");
+    assert_eq!(r.headers().get_all(SET_COOKIE).iter().count(), 2);
+    // the login of the reverse proxy and the `Proxy` header never reach the previewed code
+    assert_eq!(
+        body(r).await,
+        "marker-source POST q=x y p=Ada auth=none proxy=none token=none"
+    );
+    let r = s
+        .client
+        .get(format!("{}/echo.php", s.base))
+        .header("authorization", "Bearer app-token")
+        .send()
+        .await
+        .unwrap();
+    assert!(body(r).await.contains("auth=Bearer app-token"));
+
+    let r = s.get("/go.php", None).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(r.headers()[LOCATION], "/echo.php");
+
+    // POST stays unsupported for static files
+    let r = s.client.post(format!("{}/style.css", s.base)).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn php_source_and_files_outside_the_stand_are_never_served() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let fpm = PhpFpm::start();
+    for extra in [vec![], vec![("PHP_FPM", fpm.addr.as_str())]] {
+        let s = Server::start(&remote, &extra).await;
+        let mut paths = vec!["/lib.phtml", "/upper.PHP", "/leak.txt", "/leak.php"];
+        if extra.is_empty() {
+            // without PHP_FPM nothing runs, and no source may be shown either
+            paths.extend(["/echo.php", "/source.txt", "/go.php"]);
+        }
+        for p in paths {
+            let r = s.get(p, None).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p} {extra:?}");
+            let b = body(r).await;
+            assert!(!b.contains("marker-source") && !b.contains(TOKEN), "{p}: {b}");
+        }
+        if extra.is_empty() {
+            let b = body(s.get("/echo.php", None).await).await;
+            assert!(b.contains("PHP is not enabled"), "{b}");
+        } else {
+            // a symlink to a script runs it, it does not show it
+            let b = body(s.get("/source.txt", None).await).await;
+            assert!(b.starts_with("marker-source GET"), "{b}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn php_container_down_gives_neutral_503() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let addr = format!("127.0.0.1:{}", free_port());
+    let s = Server::start(&remote, &[("PHP_FPM", &addr)]).await;
+    let r = s.get("/", None).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let b = body(r).await;
+    assert!(b.contains("not available right now") && !b.contains(&addr), "{b}");
+    assert!(body(s.get("/style.css", None).await).await.contains("body{}"));
 }

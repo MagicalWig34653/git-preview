@@ -2,7 +2,7 @@
 
 # 1) Build always on the build platform; for a foreign target platform as a cross build.
 #    This avoids emulation (QEMU), under which compilers and linkers can crash.
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1-trixie AS build
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
@@ -28,16 +28,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     t=$(cat /rust-target) && cargo build --release --locked --target "$t" && \
     cp "target/$t/release/git-preview" /git-preview
 
-# 2) Runtime: Debian slim with git (blobless clone, worktrees), no root.
-FROM debian:bookworm-slim
+# 2) Runtime: Debian slim, no root. One image for both containers: git-preview (needs git) and
+#    `web` (PHP-FPM, started by compose with its own entrypoint).
+FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
+      php-fpm php-curl php-gd php-mbstring php-xml \
  && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/sbin/php-fpm8.* /usr/local/sbin/php-fpm \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin preview \
- && mkdir -p /data && chown 10001:10001 /data
+ && mkdir -p /data/stands && chown -R 10001:10001 /data
 COPY --from=build /git-preview /usr/local/bin/git-preview
+COPY docker/php-fpm.conf /etc/git-preview/php-fpm.conf
 ENV LISTEN=0.0.0.0:8080 DATA_DIR=/data
 EXPOSE 8080
-VOLUME ["/data"]
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/git-preview"]
