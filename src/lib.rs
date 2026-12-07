@@ -5,5 +5,6 @@ mod php;
 pub mod refs;
 pub mod repo;
 pub mod server;
+pub mod stand;
 pub mod state;
 pub mod token;

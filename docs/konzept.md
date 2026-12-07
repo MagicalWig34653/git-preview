@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 6, Stand 07.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Fassung 7, Stand 07.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
@@ -70,8 +70,8 @@ selbst nie Code aus dem Repo aus. Dateien mit PHP-Endung werden nie als Quelltex
 
 **Abhängigkeiten.** `axum`, `tokio`, `serde`/`serde_json`, `mime_guess`, `form_urlencoded`,
 `tracing`. Für Tests `reqwest` und `tempfile`. Git selbst ist im Image enthalten (`git` aus Debian
-bookworm), weil blobless Klone und Worktrees die Git-Logik brauchen; eine Git-Bibliothek in Rust
-(gix, git2) bildet Promisor-Nachladen und Worktrees nicht vollständig ab.
+trixie), weil blobless Klone die Git-Logik brauchen; eine Git-Bibliothek in Rust
+(gix, git2) bildet das Promisor-Nachladen nicht vollständig ab.
 
 **Tests.** Einheitentests für `refs` und `state`; End-to-End-Tests starten das echte Binary als
 Prozess gegen ein lokales Test-Remote (`file://`, mit Branches und `refs/pull/*`) und prüfen
@@ -91,12 +91,12 @@ Refs sowie die Grenzen. CI: GitHub Actions mit `cargo fmt --check`, `cargo clipp
 
 (1) *Ein* Klon, bare und blobless: die Historie liegt einmal da (gemessen 0,6 MB statt 176 MB für ein
 Beispielrepo mit großen Bildern), Dateiinhalte kommen erst, wenn ein Stand sie braucht. (2) Je Stand
-ein Verzeichnis `stands/<sha>/`. Gebaut ist derzeit ein `git worktree` je Stand. Entschieden sind
-Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher (Abschnitt 10, Punkt 4), noch
-nicht umgesetzt. Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
+ein Verzeichnis `stands/<sha>/` aus harten Links auf einen gemeinsamen, nur lesbaren Dateispeicher
+`stands/.store/`: Eine Datei, die in mehreren Ständen gleich ist, liegt einmal da und verschwindet,
+wenn kein Stand sie mehr nutzt. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
 `DEFAULT_REF` bleibt immer.
 
-*Messung (Beispielrepo mit großen Bildern, 295 Commits, 63 MB je Stand, 20 Stände):* als Worktrees 1.247 MB (dicht) bzw. 751 MB
+*Messung (Beispielrepo mit großen Bildern, 295 Commits, 63 MB je Stand, 20 Stände):* als Worktrees (frühere Fassung) 1.247 MB (dicht) bzw. 751 MB
 (gestreut) an Dateien, mit harten Links 186 bis 299 MB samt Klon. `MAX_DISK_MB` begrenzt in jedem
 Fall; Vorgabe 2048 MB.
 
@@ -155,9 +155,9 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 
 ## 9. Reihenfolge danach
 
-Erledigt: Token für private Repos und der zweite Container `web` mit PHP. Offen: (1) Verzeichnisse
-aus harten Links (Abschnitt 10, Punkt 4). (2) `ALLOWED_REFS`, Statusseite, Webhook (optional,
-Punkt 7), `OVERLAY_DIR`. (3) Image-Push aus GitHub Actions.
+Erledigt: Token für private Repos, der zweite Container `web` mit PHP und Stände aus harten Links.
+Offen: (1) `ALLOWED_REFS`, Statusseite, Webhook (optional,
+Punkt 7), `OVERLAY_DIR`. (2) Image-Push aus GitHub Actions.
 
 <!--raw-typst #pagebreak()-->
 
@@ -172,7 +172,7 @@ danach erteilten Bauauftrag und wurden dem Projektinhaber als Fragen gestellt; b
 | 1 | Name | entschieden | `git-preview`, passt zu `?git=`. |
 | 2 | Alter Entwurf für einen Vorschau-Server im Repo einer Anwendung | entschieden | Wird geschlossen; dieses Projekt ersetzt ihn. Betrifft nicht dieses Repo. |
 | 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Kein zusätzliches Aufräumen des Klons. |
-| 4 | `git worktree` oder Verzeichnisse aus harten Links | entschieden 06.12. | Harte Links auf einen gemeinsamen Dateispeicher. Noch nicht umgesetzt; gebaut ist ein `git worktree` je Stand. Der Wechsel betrifft nur `Repo::ensure_stand`. |
+| 4 | `git worktree` oder Verzeichnisse aus harten Links | entschieden 06.12., umgesetzt | Harte Links auf einen gemeinsamen Dateispeicher (Abschnitt 5). |
 | 5 | Ein oder zwei Container | entschieden 06.12., umgesetzt | Zwei Container aus einem Image, sobald PHP oder ein Token dazukommt: `git-preview` mit Token, `web` mit PHP ohne Token. |
 | 6 | `OVERLAY_DIR` | entschieden | Bleibt als Einstellung (Abschnitt 6), noch nicht gebaut. |
 | 7 | Geschlossene PRs | entschieden | Anfangs ohne Webhook: Ein geschlossener PR verschwindet nach `CLEANUP_DAYS` ohne Aufruf oder früher über die Grenzen. Der Webhook bleibt als Option. |

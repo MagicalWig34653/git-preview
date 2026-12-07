@@ -9,9 +9,8 @@ No banner, the preview looks like the real site.
 > Use it only for your own or trusted repositories and only behind a reverse proxy with login.
 > With PHP, that code also runs on your host (in its own container) and can read every checked-out state.
 
-Status: static and PHP sites, public and private repositories. Webhook and status page follow;
-storing states as hard-linked directories instead of one `git worktree` each is decided but not built
-yet (`docs/entscheidungen.md`).
+Status: static and PHP sites, public and private repositories. Webhook and status page follow
+(decisions: `docs/entscheidungen.md`).
 
 ## Run it
 
@@ -106,8 +105,12 @@ The cookie holds the full commit id, so a link shows a fixed state. After a new 
 ## Storage
 
 One bare, blobless clone (`--filter=blob:none`): history only, file contents are fetched when a state
-needs them. One `git worktree` per state at `stands/<commit id>`. Limits: `MAX_REFS`, `CLEANUP_DAYS`,
-`MAX_DISK_MB` (least recently used first; a new state that does not fit is rejected with 503).
+needs them. Each state is a plain directory `stands/<commit id>` made of hard links into one file store
+(`stands/.store`): a file that is the same in several states exists once. The files are read-only, and a
+file no state uses any more is deleted. They are the files as committed: `.gitattributes` conversions
+(such as `eol=crlf`) are not applied, submodules stay empty folders. Limits: `MAX_REFS`, `CLEANUP_DAYS`,
+`MAX_DISK_MB` (each file counted once; least recently used state first; a new state that does not fit
+is rejected with 503). `DATA_DIR` must be on a file system with hard links.
 
 ## Development
 

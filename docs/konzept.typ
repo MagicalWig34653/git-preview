@@ -1,10 +1,10 @@
 // PDF des Konzepts. Quelle ist docs/konzept.md (eine Quelle für Repo und PDF).
 // Bauen: typst compile docs/konzept.typ docs/konzept.pdf
 #import "@preview/cmarker:0.1.6"
-#set document(title: "git-preview: Konzept, Fassung 6", author: "git-preview")
+#set document(title: "git-preview: Konzept, Fassung 7", author: "git-preview")
 #set page(paper: "a4", margin: (x: 18mm, y: 17mm), footer: context [
   #set text(8pt, fill: luma(110))
-  git-preview · Konzept Fassung 6 · Stand 07.12.2026 #h(1fr) #counter(page).display("1 / 1", both: true)
+  git-preview · Konzept Fassung 7 · Stand 07.12.2026 #h(1fr) #counter(page).display("1 / 1", both: true)
 ])
 #set text(font: "Helvetica Neue", size: 9.5pt, lang: "de")
 #set par(justify: false, leading: 0.6em, spacing: 0.85em)

@@ -1,6 +1,7 @@
 //! End-to-end: the real binary as a process against a local `file://` remote.
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Client, StatusCode, redirect::Policy};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -194,10 +195,27 @@ impl Server {
         std::fs::read_to_string(self.logs.path().join("server.log")).unwrap()
     }
 
+    fn file(&self, sha: &str, rel: &str) -> PathBuf {
+        self.data.path().join("stands").join(sha).join(rel)
+    }
+
+    /// Blobs in the shared file store.
+    fn store(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.data.path().join("stands/.store"))
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
     fn stands(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.data.path().join("stands"))
             .map(|d| {
                 d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
                     .collect()
             })
             .unwrap_or_default();
@@ -211,7 +229,7 @@ async fn body(r: reqwest::Response) -> String {
 }
 
 #[tokio::test]
-async fn default_ref_without_cookie_serves_main_from_blobless_clone_and_worktree() {
+async fn default_ref_without_cookie_serves_main_from_blobless_clone() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[]).await;
     let r = s.get("/", None).await;
@@ -223,17 +241,16 @@ async fn default_ref_without_cookie_serves_main_from_blobless_clone_and_worktree
     let r = s.get("/style.css", None).await;
     assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/css"));
 
-    // blobless bare clone, one worktree per stand named by the full commit id
+    // blobless bare clone, one directory per stand named by the full commit id, no git worktree
     let repo = s.data.path().join("repo.git");
     assert_eq!(git(&repo, &["rev-parse", "--is-bare-repository"]), "true");
     assert_eq!(git(&repo, &["config", "remote.origin.partialclonefilter"]), "blob:none");
     assert_eq!(s.stands(), vec![remote.main.clone()]);
     assert!(
-        s.data.path().join("stands").join(&remote.main).join(".git").is_file(),
-        "worktree"
+        !s.data.path().join("stands").join(&remote.main).join(".git").exists(),
+        "plain directory, no worktree"
     );
-    let wt = git(&repo, &["worktree", "list", "--porcelain"]);
-    assert!(wt.contains(&remote.main), "{wt}");
+    assert!(!repo.join("worktrees").exists(), "no git worktree");
     // the big blob was never fetched
     let objs = git(
         &repo,
@@ -436,6 +453,144 @@ async fn max_disk_rejects_stand_that_does_not_fit() {
     assert!(r.headers().get(SET_COOKIE).is_none());
     assert!(!s.stands().contains(&remote.big), "rejected stand removed");
     assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stands are directories of hard links into one shared, read-only file store.
+
+#[tokio::test]
+async fn stands_share_unchanged_files_as_read_only_hard_links() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    s.get("/", None).await;
+    s.select("feat%2Fmenu").await;
+    let meta = |sha: &str, rel: &str| std::fs::metadata(s.file(sha, rel)).unwrap();
+    for rel in ["style.css", "sub/page.html"] {
+        assert_eq!(meta(&remote.main, rel).ino(), meta(&remote.feat, rel).ino(), "{rel}");
+        assert_eq!(meta(&remote.main, rel).nlink(), 3, "{rel}: store and two stands");
+    }
+    assert_ne!(
+        meta(&remote.main, "index.html").ino(),
+        meta(&remote.feat, "index.html").ino()
+    );
+    // a write would change every stand: nobody may write
+    assert_eq!(meta(&remote.main, "style.css").mode() & 0o777, 0o444);
+}
+
+#[tokio::test]
+async fn stand_keeps_executable_bit_symlinks_and_odd_file_names() {
+    let remote = Remote::new();
+    git(&remote.work, &["checkout", "-q", "-b", "modes", "main"]);
+    // same content as style.css, but executable: must not change the mode of the other file
+    write(&remote.work, "run.sh", b"body{}");
+    std::fs::set_permissions(remote.work.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("sub/page.html", remote.work.join("link.html")).unwrap();
+    write(&remote.work, "a b/\u{e4} \"q\".txt", b"odd name");
+    git(&remote.work, &["add", "."]);
+    git(&remote.work, &["commit", "-q", "-m", "modes"]);
+    git(&remote.work, &["push", "-q", "origin", "modes"]);
+    let sha = git(&remote.work, &["rev-parse", "HEAD"]);
+
+    let s = Server::start(&remote, &[]).await;
+    let c = s.select("modes").await;
+    let mode = |rel: &str| std::fs::metadata(s.file(&sha, rel)).unwrap().mode() & 0o777;
+    assert_eq!((mode("run.sh"), mode("style.css")), (0o555, 0o444));
+    assert_eq!(
+        std::fs::read_link(s.file(&sha, "link.html")).unwrap(),
+        Path::new("sub/page.html")
+    );
+    assert!(
+        body(s.get("/link.html", Some(&c)).await)
+            .await
+            .contains("sub page main")
+    );
+    let r = s.get("/a%20b/%C3%A4%20%22q%22.txt", Some(&c)).await;
+    assert_eq!(body(r).await, "odd name");
+}
+
+#[tokio::test]
+async fn removed_stand_frees_the_files_only_it_used() {
+    let remote = Remote::new();
+    let blob = |rev: &str| git(&remote.work, &["rev-parse", rev]);
+    let s = Server::start(&remote, &[("MAX_REFS", "2")]).await;
+    s.select("feat%2Fmenu").await;
+    assert!(s.store().contains(&blob("feat/menu:index.html")));
+    s.select("pr-12").await; // evicts feat
+    let store = s.store();
+    assert!(!store.contains(&blob("feat/menu:index.html")), "{store:?}");
+    assert!(store.contains(&blob("pr12:index.html")), "{store:?}");
+    assert!(store.contains(&blob("main:style.css")), "{store:?}");
+}
+
+#[tokio::test]
+async fn max_disk_counts_a_file_shared_by_stands_once() {
+    let remote = Remote::new();
+    // same 3 MB file as `big`, one more page
+    git(&remote.work, &["checkout", "-q", "-b", "big2", "big"]);
+    write(&remote.work, "more.html", b"more");
+    git(&remote.work, &["add", "more.html"]);
+    git(&remote.work, &["commit", "-q", "-m", "big2"]);
+    git(&remote.work, &["push", "-q", "origin", "big2"]);
+    // clone 3 MB + file store 3 MB fit; counting every stand (9 MB) would not
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "8")]).await;
+    s.select("big").await;
+    s.select("big2").await;
+    assert_eq!(s.stands().len(), 3, "{:?}", s.stands());
+}
+
+#[tokio::test]
+async fn files_of_a_stand_are_fetched_in_one_batch() {
+    let remote = Remote::new();
+    let trace = TempDir::new().unwrap();
+    let trace = trace.path().join("trace.log");
+    let s = Server::start(&remote, &[("GIT_TRACE", trace.to_str().unwrap())]).await;
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    // Git's own on-demand fetch would be one request to the remote per file
+    assert!(!log.contains("fetch.negotiationAlgorithm=noop fetch"), "{log}");
+}
+
+#[tokio::test]
+async fn worktree_stands_of_an_older_version_are_rebuilt() {
+    let remote = Remote::new();
+    let data = TempDir::new().unwrap();
+    let old = format!("stands/{}", remote.main);
+    write(data.path(), &format!("{old}/index.html"), b"old worktree");
+    write(data.path(), &format!("{old}/.git"), b"gitdir: /nowhere");
+    // not ours (e.g. the root of a freshly mounted disk): left alone
+    write(data.path(), "stands/lost+found", b"keep");
+    let s = Server::start(&remote, &[("DATA_DIR", data.path().to_str().unwrap())]).await;
+    assert_eq!(body(s.get("/", None).await).await, "<h1>main v1</h1>");
+    assert!(!data.path().join(&old).join(".git").exists());
+    assert!(data.path().join("stands/lost+found").is_file());
+}
+
+#[tokio::test]
+async fn tree_entry_that_would_leave_the_stand_is_refused() {
+    use std::io::Write;
+    let remote = Remote::new();
+    let bare = PathBuf::from(remote.url.strip_prefix("file://").unwrap());
+    let blob = git(&bare, &["rev-parse", "main:style.css"]);
+    // a hand-made tree, as only a hostile remote would send it: a file named `..`
+    let mut raw = b"100644 ..\0".to_vec();
+    raw.extend((0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()));
+    let mut child = Command::new("git")
+        .current_dir(&bare)
+        .args(["hash-object", "-t", "tree", "-w", "--literally", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&raw).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let commit = git(&bare, &["commit-tree", "-m", "evil", &tree]);
+    git(&bare, &["update-ref", "refs/heads/evil", &commit]);
+
+    let s = Server::start(&remote, &[]).await;
+    let r = s.get("/?git=evil", None).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(s.stands(), vec![remote.main.clone()]);
 }
 
 // ---------------------------------------------------------------------------------------------
