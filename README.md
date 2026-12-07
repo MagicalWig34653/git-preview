@@ -14,12 +14,14 @@ vs. hard-linked directories (A), and one vs. two containers (B); see `docs/konze
 
 ## Run it
 
-The image `ghcr.io/magicalwig34653/git-preview` is **private for now**. Until it is public, build it
-yourself from the `Dockerfile`:
+The image `ghcr.io/magicalwig34653/git-preview` is public (multi-arch, `linux/amd64` and `linux/arm64`),
+no login is needed to pull it:
 
 ```sh
-docker build -t ghcr.io/magicalwig34653/git-preview:latest .
+docker pull ghcr.io/magicalwig34653/git-preview:latest
 ```
+
+To build it yourself instead, use `docker build -t ghcr.io/magicalwig34653/git-preview:latest .`.
 
 Then copy [`compose.example.yaml`](compose.example.yaml) to `compose.yaml`, set `REPO_URL` to your
 repository and start it:
