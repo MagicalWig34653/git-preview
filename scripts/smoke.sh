@@ -156,7 +156,8 @@ if dc exec -T web getent hosts remote >/dev/null; then fail "web reaches the rep
 # nor in the log or the data volume (the image is built before this token exists)
 if dc logs 2>/dev/null | grep -F "$TOKEN" >/dev/null; then fail "token in a log"; fi
 if dc exec -T git-preview grep -rq "$TOKEN" /data; then fail "token in the data volume"; fi
-# main and feat/smoke: two stands, each a git worktree
-dc exec -T git-preview sh -c 'n=0; for f in /data/stands/*/.git; do [ -f "$f" ] && n=$((n+1)); done; [ "$n" -eq 2 ]' ||
-  fail "worktree per stand"
+# main and feat/smoke: two stands of hard links; the unchanged file is the same file in both
+dc exec -T git-preview sh -c 'set -- /data/stands/*/style.css; [ "$#" -eq 2 ] && [ "$1" -ef "$2" ] && [ "$(stat -c %h,%a "$1")" = 3,444 ]' ||
+  fail "stands of hard links"
+log "stands               -> style.css is one read-only file, linked by the store and both stands"
 log "SMOKE OK $PLATFORM"
