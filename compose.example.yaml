@@ -1,9 +1,15 @@
 # Example only: example.com is a placeholder. Put a reverse proxy with login and TLS in front.
+# Two containers from one image: `git-preview` holds the token and never runs repository code;
+# `web` runs PHP, has no token and sees only the checked-out states, read-only.
+# Public repository: remove GIT_TOKEN_FILE and both `secrets` blocks.
+# Static site: remove PHP_FPM, the `web` service and the `php` network.
 services:
   git-preview:
     image: ghcr.io/magicalwig34653/git-preview:latest
     environment:
       REPO_URL: https://github.com/example/site.git
+      GIT_TOKEN_FILE: /run/secrets/git_token
+      PHP_FPM: web:9000
       DEFAULT_REF: main
       REF_PARAM: git
       COOKIE_NAME: preview_ref
@@ -11,8 +17,11 @@ services:
       MAX_REFS: "20"
       CLEANUP_DAYS: "7"
       MAX_DISK_MB: "2048"
-    volumes: [data:/data]
-    networks: [proxy]
+    secrets: [git_token]
+    volumes:
+      - data:/data
+      - stands:/data/stands
+    networks: [proxy, php]
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -20,5 +29,35 @@ services:
     cpus: 0.5
     mem_limit: 256m
     pids_limit: 128
-volumes: { data: {} }
-networks: { proxy: { external: true } }
+
+  web:
+    image: ghcr.io/magicalwig34653/git-preview:latest
+    entrypoint: [php-fpm, --nodaemonize, --fpm-config, /etc/git-preview/php-fpm.conf]
+    user: "10002:10002"
+    # no `environment`, no `secrets`, and never the `data` volume: only the states, read-only
+    volumes:
+      - stands:/data/stands:ro
+    # internal network: previewed PHP code reaches neither the internet nor your proxy network
+    networks: [php]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
+
+# the token file: one line, a read-only token; it must be readable for uid 10001 (see README)
+secrets:
+  git_token:
+    file: ./git_token
+
+volumes:
+  data: {}
+  stands: {}
+
+networks:
+  proxy:
+    external: true
+  php:
+    internal: true

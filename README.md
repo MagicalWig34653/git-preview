@@ -7,10 +7,11 @@ No banner, the preview looks like the real site.
 
 > **Warning:** whoever can push a branch or open a pull request decides what this service serves.
 > Use it only for your own or trusted repositories and only behind a reverse proxy with login.
+> With PHP, that code also runs on your host (in its own container) and can read every checked-out state.
 
-Status: skeleton. Static files are served by the service itself; PHP, private repositories (token),
-webhook and status page follow. Open questions to the project owner: one `git worktree` per state
-vs. hard-linked directories (A), and one vs. two containers (B); see `docs/konzept.md`, section 10.
+Status: static and PHP sites, public and private repositories. Webhook and status page follow;
+storing states as hard-linked directories instead of one `git worktree` each is decided but not built
+yet (`docs/entscheidungen.md`).
 
 ## Run it
 
@@ -36,9 +37,39 @@ docker compose up -d                   # uses compose.yaml
 - Only for a quick local test without a proxy: add `ports: ["127.0.0.1:8080:8080"]` and open
   `http://localhost:8080/`. The cookie is marked `Secure`; Chrome and Firefox accept it on `localhost`.
 - Health check: `GET /_preview/health` returns `ok`.
-- Only public repositories for now; a token for private ones is planned (see `docs/konzept.md`).
 - Error pages (invalid or unknown branch/PR/commit, missing page, service busy) are short English
   texts like the rest of the project; each one links `/?git=-` back to the default state.
+
+## Private repository
+
+Create a token that can only **read** this one repository (GitHub: fine-grained personal access token
+with *Contents: read*, plus *Pull requests: read* for `?git=pr-<n>`). Put it into the file `git_token`
+next to `compose.yaml`; `git-preview` runs as uid 10001 and must be able to read it:
+
+```sh
+( umask 077; cat > git_token )          # paste the token, then Ctrl-D
+sudo chown 10001 git_token
+```
+
+`compose.example.yaml` mounts it as a Docker secret into `git-preview` only. The token is not part of
+the image and is never written to the Git configuration, the volumes, the log or a page; it is only
+sent over https to the host of `REPO_URL`. The file is read each time Git asks, so a new token written into it needs no restart.
+For a public repository remove `GIT_TOKEN_FILE` and both `secrets` blocks.
+
+## PHP: two containers, one image
+
+| Container | Does | Has |
+|---|---|---|
+| `git-preview` | fetches, creates states, sets the cookie, serves static files, passes `*.php` on | the token; never runs repository code |
+| `web` | runs PHP (PHP-FPM 8.4 with curl, gd, mbstring, xml) | no token, no clone, only the states, read-only |
+
+- `PHP_FPM=web:9000` switches PHP on. Without it only static files are served. Files ending in `.php`, `.phtml`, `.phar` or `.php5` and the like are never shown as source (other names, e.g. `.inc`, are ordinary files).
+- `web` is on an internal network: previewed code cannot reach the internet or your proxy network.
+  If your pages must call other services, add a network to `web` on purpose.
+- Nothing is writable except `/tmp` (sessions, uploads). No database, no Composer, no build step,
+  no URL rewriting (`.htaccess`, front controller).
+- `Authorization: Basic` (the login of your reverse proxy) is not passed on to PHP.
+- For a static site remove `PHP_FPM`, the `web` service and the `php` network.
 
 ## Usage
 
@@ -58,7 +89,9 @@ The cookie holds the full commit id, so a link shows a fixed state. After a new 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `REPO_URL` | required | repository URL without credentials |
+| `REPO_URL` | required | repository URL without credentials (refused otherwise) |
+| `GIT_TOKEN_FILE` | empty | file with a read-only token for a private repository; needs an https `REPO_URL` |
+| `PHP_FPM` | empty | `host:port` of the PHP-FPM container; empty = static files only |
 | `DATA_DIR` | `/data` | working directory (volume) |
 | `LISTEN` | `0.0.0.0:8080` | listen address |
 | `DEFAULT_REF` | `main` | branch served without cookie; its state is always kept |
@@ -79,14 +112,15 @@ needs them. One `git worktree` per state at `stands/<commit id>`. Limits: `MAX_R
 ## Development
 
 ```sh
-cargo test                      # unit tests and end-to-end tests (needs git)
+cargo test                      # unit tests and end-to-end tests (needs git and php-fpm)
 scripts/image-lokal.sh bauen    # multi-arch image (linux/amd64 + linux/arm64), local only
-scripts/smoke.sh linux/arm64    # smoke test of the image per platform
+scripts/smoke.sh linux/arm64    # compose.example.yaml with a private PHP repository, per platform
 ```
 
 ## Kurz auf Deutsch
 
 Vorschau-Server für jeden Git-Stand: `?git=<ref>` setzt ein Cookie, danach liefert `/` diesen Stand.
+Private Repos über ein nur lesendes Token (`GIT_TOKEN_FILE`), PHP in einem zweiten Container ohne Token.
 Nur für eigene Repos und nur hinter einer Anmeldung betreiben. Konzept: `docs/konzept.md`,
 Entscheidungen: `docs/entscheidungen.md`.
 

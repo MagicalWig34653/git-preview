@@ -1,4 +1,5 @@
 //! All settings come from the environment.
+use crate::token;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,10 @@ pub struct Config {
     pub cleanup_days: u64,
     pub max_disk_mb: u64,
     pub fetch_interval_secs: u64,
+    /// file with a read-only token for a private repository
+    pub git_token_file: Option<PathBuf>,
+    /// `host:port` of PHP-FPM; unset = static files only, PHP source is never served
+    pub php_fpm: Option<String>,
 }
 
 impl Config {
@@ -29,6 +34,13 @@ impl Config {
         let repo_url = get("REPO_URL")
             .filter(|v| !v.is_empty())
             .ok_or("REPO_URL is required")?;
+        if token::has_credentials(&repo_url) {
+            return Err("REPO_URL must not contain credentials, use GIT_TOKEN_FILE".into());
+        }
+        let git_token_file = get("GIT_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+        if git_token_file.is_some() && !token::safe_for_token(&repo_url) {
+            return Err("GIT_TOKEN_FILE needs an https REPO_URL".into());
+        }
         let default_ref = s("DEFAULT_REF", "main");
         if crate::refs::parse(&default_ref).is_err() {
             return Err("DEFAULT_REF is not a valid branch name".into());
@@ -38,6 +50,8 @@ impl Config {
             return Err("DOCROOT_SUBDIR must not contain . or ..".into());
         }
         Ok(Config {
+            git_token_file,
+            php_fpm: get("PHP_FPM").filter(|v| !v.is_empty()),
             repo_url,
             data_dir: PathBuf::from(s("DATA_DIR", "/data")),
             listen: s("LISTEN", "0.0.0.0:8080"),

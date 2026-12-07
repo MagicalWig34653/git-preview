@@ -1,15 +1,18 @@
-//! HTTP layer: `?git=` selects a stand via cookie, everything else is served from the stand.
+//! HTTP layer: `?git=` selects a stand via cookie, everything else is served from the stand;
+//! PHP scripts run in the PHP-FPM container, if one is configured.
 use crate::config::Config;
+use crate::php;
 use crate::refs::{RefInput, is_full_sha, parse};
 use crate::repo::{Error, Repo};
 use axum::{
     Router,
     body::Body,
-    extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +23,9 @@ struct App {
 }
 
 type Shared = Arc<App>;
+
+/// Largest request body passed on to PHP.
+const MAX_BODY: usize = 8 * 1024 * 1024;
 
 /// Opens the repository, prepares the default stand (errors only logged), starts the hourly
 /// cleanup and returns the router.
@@ -52,13 +58,21 @@ async fn no_index(mut res: Response) -> Response {
     res
 }
 
-async fn handle(State(app): State<Shared>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
-    if method != Method::GET && method != Method::HEAD {
-        return page(StatusCode::METHOD_NOT_ALLOWED, Msg::Unsupported, &app.cfg.ref_param);
+async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
+    let (head, body) = req.into_parts();
+    let (method, uri, headers) = (head.method, head.uri, head.headers);
+    let read_only = method == Method::GET || method == Method::HEAD;
+    let unsupported = || page(StatusCode::METHOD_NOT_ALLOWED, Msg::Unsupported, &app.cfg.ref_param);
+    // everything but GET and HEAD only makes sense for a PHP script
+    if !read_only && app.cfg.php_fpm.is_none() {
+        return unsupported();
     }
     let query = uri.query().unwrap_or("");
     let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
     if let Some((_, value)) = pairs.iter().find(|(k, _)| *k == app.cfg.ref_param) {
+        if !read_only {
+            return unsupported();
+        }
         return select(&app, uri.path(), &pairs, value).await;
     }
     let cookie = cookie_value(&headers, &app.cfg.cookie_name);
@@ -66,7 +80,81 @@ async fn handle(State(app): State<Shared>, method: Method, uri: Uri, headers: He
         Ok(s) => s,
         Err(e) => return error_page(e, &app.cfg.ref_param),
     };
-    serve_file(&app, &sha, uri.path(), method == Method::HEAD).await
+    let (file, docroot) = match find_file(&app, &sha, uri.path()) {
+        Ok(found) => found,
+        Err(msg) => return page(StatusCode::NOT_FOUND, msg, &app.cfg.ref_param),
+    };
+    match (&app.cfg.php_fpm, Kind::of(&file)) {
+        (Some(addr), Kind::Php) => {
+            let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+                return page(StatusCode::PAYLOAD_TOO_LARGE, Msg::Unsupported, &app.cfg.ref_param);
+            };
+            let script = php::Script {
+                file: &file,
+                docroot: &docroot,
+            };
+            let incoming = php::Incoming {
+                method: &method,
+                uri: &uri,
+                headers: &headers,
+                peer,
+                body,
+            };
+            match php::run(addr, script, incoming).await {
+                Some(res) => res,
+                None => error_page(Error::Unavailable, &app.cfg.ref_param),
+            }
+        }
+        (None, Kind::Php) => page(StatusCode::NOT_FOUND, Msg::PhpDisabled, &app.cfg.ref_param),
+        (_, Kind::PhpLike) => page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param),
+        (_, Kind::Static) if !read_only => unsupported(),
+        (_, Kind::Static) => serve_file(&app, &file, method == Method::HEAD).await,
+    }
+}
+
+enum Kind {
+    /// `*.php`: runs in PHP-FPM
+    Php,
+    /// other PHP endings: never run and never shown
+    PhpLike,
+    Static,
+}
+
+impl Kind {
+    fn of(file: &Path) -> Kind {
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let lower = ext.to_ascii_lowercase();
+        if ext == "php" {
+            Kind::Php
+        } else if lower.starts_with("php") || matches!(lower.as_str(), "phtml" | "phar" | "pht") {
+            Kind::PhpLike
+        } else {
+            Kind::Static
+        }
+    }
+}
+
+/// The file of the stand that the URL path names, plus the document root, both canonical. The file
+/// must stay inside the stand (no symlink out of it).
+fn find_file(app: &App, sha: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), Msg> {
+    let root = app.repo.stand_dir(sha);
+    let mut file = resolve_path(&root, &app.cfg.docroot_subdir, raw_path).ok_or(Msg::MissingPage)?;
+    if file.is_dir() {
+        let index_php = file.join("index.php");
+        let index_html = file.join("index.html");
+        file = if index_php.is_file() && (app.cfg.php_fpm.is_some() || !index_html.is_file()) {
+            index_php
+        } else {
+            index_html
+        };
+    }
+    let real_root = std::fs::canonicalize(&root).map_err(|_| Msg::MissingPage)?;
+    let real = std::fs::canonicalize(&file).map_err(|_| Msg::MissingPage)?;
+    let docroot = std::fs::canonicalize(root.join(&app.cfg.docroot_subdir)).map_err(|_| Msg::MissingPage)?;
+    if !real.starts_with(&real_root) || !docroot.starts_with(&real_root) || !real.is_file() {
+        return Err(Msg::MissingPage);
+    }
+    Ok((real, docroot))
 }
 
 async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) -> Response {
@@ -119,23 +207,11 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|v| is_full_sha(v))
 }
 
-async fn serve_file(app: &App, sha: &str, raw_path: &str, head: bool) -> Response {
-    let root = app.repo.stand_dir(sha);
-    let Some(file) = resolve_path(&root, &app.cfg.docroot_subdir, raw_path) else {
+async fn serve_file(app: &App, real: &Path, head: bool) -> Response {
+    let Ok(bytes) = tokio::fs::read(real).await else {
         return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     };
-    let file = if file.is_dir() { file.join("index.html") } else { file };
-    // the canonical file must stay inside the stand (no symlink out of it)
-    let (Ok(real), Ok(real_root)) = (std::fs::canonicalize(&file), std::fs::canonicalize(&root)) else {
-        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
-    };
-    if !real.starts_with(&real_root) || !real.is_file() {
-        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
-    }
-    let Ok(bytes) = tokio::fs::read(&real).await else {
-        return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
-    };
-    let mime = mime_guess::from_path(&real).first_or_octet_stream();
+    let mime = mime_guess::from_path(real).first_or_octet_stream();
     let ct = if mime.type_() == "text" {
         format!("{mime}; charset=utf-8")
     } else {
@@ -185,6 +261,7 @@ enum Msg {
     MissingPage,
     Unavailable,
     Unsupported,
+    PhpDisabled,
 }
 
 /// Fixed, neutral pages: never a path, a token or Git output. Each one names the way back.
@@ -195,6 +272,7 @@ fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
         Msg::MissingPage => "This page does not exist in the selected state.",
         Msg::Unavailable => "This preview is not available right now. Please try again later.",
         Msg::Unsupported => "This request is not supported.",
+        Msg::PhpDisabled => "This is a PHP page, and PHP is not enabled for this preview.",
     };
     // the parameter name comes from the configuration, keep it out of the markup anyway
     let param: String = param

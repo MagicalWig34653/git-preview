@@ -1,65 +1,162 @@
 #!/usr/bin/env bash
-# Smoke test of the built image for one platform, against a throwaway local repository:
+# Smoke test of the built image for one platform, with the services of compose.example.yaml:
 #   scripts/smoke.sh linux/amd64|linux/arm64 [image]
-# Starts only its own container (git-preview-smoke-*) and removes only that one.
+# A throwaway private repository (HTTPS, token) with PHP is served; PHP of main and of a branch
+# must answer, and the token must not be reachable from the PHP container.
+# Starts only its own compose project (git-preview-smoke-*) and removes only that one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PLATFORM=${1:?platform, e.g. linux/arm64}
 IMAGE=${2:-git-preview:abnahme}
-NAME="git-preview-smoke-${PLATFORM#linux/}-$$"
+PROJECT="git-preview-smoke-${PLATFORM#linux/}-$$"
 # below the repo (shared with the Docker VM on macOS, e.g. Colima), target/ is ignored by git
 mkdir -p target
 TMP=$(mktemp -d "$PWD/target/smoke.XXXXXX")
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
+dc() { docker compose -p "$PROJECT" -f compose.example.yaml -f "$TMP/override.yaml" "$@"; }
+cleanup() {
+  [ -f "$TMP/override.yaml" ] && dc down -v --remove-orphans >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
 trap cleanup EXIT
 
+# the token is a fresh canary; its prefix is what the probe below searches for
+TOKEN="smoketok_$(openssl rand -hex 16)"
+printf '%s\n' "$TOKEN" > "$TMP/git_token"
+
 g() { git -c user.name=Smoke -c user.email=smoke@example.com -c commit.gpgsign=false "$@"; }
-g init -q --bare -b main "$TMP/remote.git"
-g -C "$TMP/remote.git" config uploadpack.allowFilter true
-g -C "$TMP/remote.git" config uploadpack.allowAnySHA1InWant true
+g init -q --bare -b main "$TMP/srv/site.git"
+g -C "$TMP/srv/site.git" config uploadpack.allowFilter true
+g -C "$TMP/srv/site.git" config uploadpack.allowAnySHA1InWant true
 g init -q -b main "$TMP/work"
-echo '<h1>smoke main</h1>' > "$TMP/work/index.html"
+echo '<?php echo "<h1>smoke main, PHP ", PHP_MAJOR_VERSION, " computes ", 6 * 7, "</h1>\n";' > "$TMP/work/index.php"
+echo 'body{}' > "$TMP/work/style.css"
+ln -s /run/secrets/git_token "$TMP/work/leak.txt"
+# runs inside the PHP container and looks for the token everywhere it can
+cat > "$TMP/work/probe.php" <<'PHP'
+<?php
+$needle = '/smoke' . 'tok_[0-9a-f]{32}/';
+$hits = [];
+$read = 0;
+$look = function (string $what, $text) use ($needle, &$hits, &$read) {
+    if (is_string($text)) { $read++; if (preg_match($needle, $text)) { $hits[] = $what; } }
+};
+$look('env', json_encode([getenv(), $_ENV, $_SERVER]));
+foreach (['/run', '/data', '/etc', '/tmp', '/proc', '/var', '/srv', '/home', '/root'] as $top) {
+    if (!is_dir($top) || !is_readable($top)) { continue; }
+    $dirs = new RecursiveCallbackFilterIterator(
+        new RecursiveDirectoryIterator($top, FilesystemIterator::SKIP_DOTS),
+        function ($f) {
+            // /proc: only environment and command line of the processes
+            if (str_starts_with($f->getPathname(), '/proc/')) {
+                return $f->isDir() ? (bool) preg_match('#^/proc/\d+$#', $f->getPathname())
+                    : in_array($f->getFilename(), ['environ', 'cmdline']);
+            }
+            return !($f->isDir() && $f->isLink());
+        }
+    );
+    foreach (new RecursiveIteratorIterator($dirs, RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD) as $f) {
+        $path = $f->getPathname();
+        $look($path, @file_get_contents($path, false, null, 0, 1 << 20));
+    }
+}
+echo 'uid=', posix_getuid(), ' files_read=', $read, ' hits=', $hits ? implode(',', $hits) : 'none',
+    ' secret=', file_exists('/run/secrets/git_token') ? 'EXISTS' : 'absent',
+    ' clone=', file_exists('/data/repo.git') ? 'EXISTS' : 'absent',
+    ' writable=', @file_put_contents(__DIR__ . '/x', 'x') === false ? 'no' : 'YES', "\n";
+PHP
 g -C "$TMP/work" add . && g -C "$TMP/work" commit -q -m main
 g -C "$TMP/work" checkout -q -b feat/smoke
-echo '<h1>smoke feat</h1>' > "$TMP/work/index.html"
+echo '<?php echo "<h1>smoke feat, PHP computes ", 6 * 7, "</h1>\n";' > "$TMP/work/index.php"
 g -C "$TMP/work" commit -q -am feat
-g -C "$TMP/work" push -q "$TMP/remote.git" main feat/smoke
-# the remote belongs to another uid than the container user; for file:// Git drops GIT_CONFIG_*
-# before upload-pack, so safe.directory must come from a global config file
-printf '[safe]\n\tdirectory = *\n' > "$TMP/gitconfig"
+g -C "$TMP/work" push -q "$TMP/srv/site.git" main feat/smoke
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=remote -addext subjectAltName=DNS:remote \
+  -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
+cp scripts/smoke-remote.py "$TMP/"
 chmod -R a+rX "$TMP"
+
+# the example file as it is shipped; only image, platform, test remote and a local port differ
+cat > "$TMP/override.yaml" <<EOF
+services:
+  git-preview:
+    image: $IMAGE
+    platform: $PLATFORM
+    environment:
+      REPO_URL: https://remote/site.git
+      GIT_SSL_CAINFO: /smoke-cert.pem
+      FETCH_INTERVAL_SECS: "0"
+      RUST_LOG: git_preview=debug
+    volumes: ["$TMP/cert.pem:/smoke-cert.pem:ro"]
+    ports: ["127.0.0.1::8080"]
+    networks: [proxy, php, remote]
+    depends_on: [remote]
+  web:
+    image: $IMAGE
+    platform: $PLATFORM
+  remote:
+    image: python:3.13-alpine
+    command: [sh, -c, "apk add -q git git-daemon && git config --system safe.directory '*' && exec python /smoke/smoke-remote.py /smoke/srv /smoke/cert.pem /smoke/key.pem /smoke/git_token"]
+    volumes: ["$TMP:/smoke:ro"]
+    networks: [remote]
+    healthcheck: { test: [CMD, nc, -z, 127.0.0.1, "443"], interval: 1s, retries: 90 }
+secrets:
+  git_token:
+    file: $TMP/git_token
+networks:
+  proxy:
+    external: false
+  remote: {}
+EOF
 
 arch=$(docker image inspect --platform "$PLATFORM" "$IMAGE" --format '{{.Architecture}}' 2>/dev/null ||
   docker image inspect "$IMAGE" --format '{{.Architecture}}')
 log "image $IMAGE platform $PLATFORM (architecture $arch)"
 [ "linux/$arch" = "$PLATFORM" ] || { echo "wrong architecture: $arch" >&2; exit 1; }
 
-docker run -d --name "$NAME" --platform "$PLATFORM" \
-  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --tmpfs /tmp --tmpfs /data:uid=10001,gid=10001 \
-  -v "$TMP/remote.git:/remote.git:ro" \
-  -e REPO_URL=file:///remote.git -e FETCH_INTERVAL_SECS=0 -e RUST_LOG=git_preview=debug \
-  -v "$TMP/gitconfig:/smoke-gitconfig:ro" -e GIT_CONFIG_GLOBAL=/smoke-gitconfig \
-  -p 127.0.0.1::8080 "$IMAGE" >/dev/null
-PORT=$(docker port "$NAME" 8080/tcp | head -1 | sed 's/.*://')
+fail() { echo "SMOKE FAILED: $*" >&2; dc logs >&2 || true; exit 1; }
+dc up -d --wait remote >/dev/null 2>&1 || fail "test remote"
+dc up -d git-preview web >/dev/null 2>&1 || fail "compose up"
+PORT=$(dc port git-preview 8080 | sed 's/.*://')
 BASE="http://127.0.0.1:$PORT"
-
-for _ in $(seq 1 60); do
+for _ in $(seq 1 90); do
   curl -fsS "$BASE/_preview/health" >/dev/null 2>&1 && break
   sleep 1
 done
-fail() { echo "SMOKE FAILED: $*" >&2; docker logs "$NAME" >&2 || true; exit 1; }
 [ "$(curl -fsS "$BASE/_preview/health")" = ok ] || fail health
-[ "$(docker exec "$NAME" id -u)" = 10001 ] || fail "not running as uid 10001"
-curl -fsS "$BASE/" | grep -q 'smoke main' || fail "default stand"
+[ "$(dc exec -T git-preview id -u)" = 10001 ] || fail "git-preview not running as uid 10001"
+[ "$(dc exec -T web id -u)" = 10002 ] || fail "web not running as uid 10002"
+
+# private repository, PHP of main and of a branch
+main=$(curl -fsS "$BASE/") || fail "default stand"
+log "GET /                -> $main"
+echo "$main" | grep -q 'smoke main, PHP 8 computes 42' || fail "PHP of main"
 hdr=$(curl -sS -o /dev/null -D - "$BASE/?git=feat%2Fsmoke")
 echo "$hdr" | grep -qi '^location: /' || fail "redirect"
 cookie=$(echo "$hdr" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(preview_ref=[0-9a-f]\{40\}\).*/\1/p')
 [ -n "$cookie" ] || fail "cookie"
-curl -fsS -H "Cookie: $cookie" "$BASE/" | grep -q 'smoke feat' || fail "selected stand"
+feat=$(curl -fsS -H "Cookie: $cookie" "$BASE/") || fail "selected stand"
+log "GET /?git=feat/smoke -> $feat"
+echo "$feat" | grep -q 'smoke feat, PHP computes 42' || fail "PHP of the branch"
+[ "$(curl -fsS "$BASE/style.css")" = 'body{}' ] || fail "static file"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?git=..%2Fx")" = 400 ] || fail "invalid ref"
+
+# the token must stay out of reach of the PHP container
+dc exec -T git-preview grep -q "$TOKEN" /run/secrets/git_token || fail "control: git-preview has no token"
+probe=$(curl -fsS "$BASE/probe.php") || fail "probe"
+log "probe.php in web     -> $probe"
+echo "$probe" | grep -Eq '^uid=10002 files_read=[0-9]{2,} hits=none secret=absent clone=absent writable=no$' ||
+  fail "token reachable from PHP"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/leak.txt")" = 404 ] || fail "symlink to the secret served"
+web_id=$(dc ps -q web)
+if docker inspect "$web_id" | grep -q "$TOKEN"; then fail "token in the configuration of web"; fi
+mounts=$(docker inspect "$web_id" --format '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}')
+log "mounts of web        -> $mounts"
+[ "$mounts" = '/data/stands:false ' ] || fail "web may only mount the states, read-only"
+if dc exec -T web getent hosts remote >/dev/null; then fail "web reaches the repository host"; fi
+# nor in the log or the data volume (the image is built before this token exists)
+if dc logs 2>/dev/null | grep -F "$TOKEN" >/dev/null; then fail "token in a log"; fi
+if dc exec -T git-preview grep -rq "$TOKEN" /data; then fail "token in the data volume"; fi
 # main and feat/smoke: two stands, each a git worktree
-docker exec "$NAME" sh -c 'n=0; for f in /data/stands/*/.git; do [ -f "$f" ] && n=$((n+1)); done; [ "$n" -eq 2 ]' ||
+dc exec -T git-preview sh -c 'n=0; for f in /data/stands/*/.git; do [ -f "$f" ] && n=$((n+1)); done; [ "$n" -eq 2 ]' ||
   fail "worktree per stand"
 log "SMOKE OK $PLATFORM"

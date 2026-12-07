@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 5, Stand 05.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Fassung 6, Stand 07.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
@@ -62,12 +62,11 @@ Newsletter-Dienst): ein statisches Binary, ein schlankes Image ohne Root.
 `git=`, mit `Set-Cookie`. (7) Jeder weitere Aufruf liest das Cookie, prüft es auf
 `^[0-9a-f]{40}$` und liefert die Datei aus `/data/stands/<sha>/<DOCROOT_SUBDIR>/<pfad>`.
 
-**Auslieferung.** Im Grundgerüst liefert der Rust-Dienst die Dateien selbst aus (entspricht
-`RUNTIME=static`), mit MIME-Typ nach Dateiendung, `index.html` für Verzeichnisse, ohne Symlinks zu
-folgen, die aus dem Stand führen. Für PHP-Repos ist ein zweiter Container `web` (nginx plus PHP-FPM,
-Volume nur lesend, kein Token) vorgeschlagen; der Rust-Dienst bliebe dann der Teil, der Refs holt,
-Stände anlegt und das Cookie setzt, und führte nie Code aus dem Repo aus. Ob es dazu kommt, ist
-Frage B in Abschnitt 10.
+**Auslieferung.** Statische Dateien liefert der Rust-Dienst selbst aus, mit MIME-Typ nach
+Dateiendung, `index.php`/`index.html` für Verzeichnisse, ohne Symlinks zu folgen, die aus dem Stand
+führen. Für PHP-Repos läuft aus demselben Image ein zweiter Container `web` (nur PHP-FPM, Stände nur
+lesend, kein Token, internes Netz); der Dienst reicht `*.php` per FastCGI dorthin weiter und führt
+selbst nie Code aus dem Repo aus. Dateien mit PHP-Endung werden nie als Quelltext ausgeliefert.
 
 **Abhängigkeiten.** `axum`, `tokio`, `serde`/`serde_json`, `mime_guess`, `form_urlencoded`,
 `tracing`. Für Tests `reqwest` und `tempfile`. Git selbst ist im Image enthalten (`git` aus Debian
@@ -92,9 +91,9 @@ Refs sowie die Grenzen. CI: GitHub Actions mit `cargo fmt --check`, `cargo clipp
 
 (1) *Ein* Klon, bare und blobless: die Historie liegt einmal da (gemessen 0,6 MB statt 176 MB für ein
 Beispielrepo mit großen Bildern), Dateiinhalte kommen erst, wenn ein Stand sie braucht. (2) Je Stand
-ein Verzeichnis `stands/<sha>/`. Gebaut ist derzeit ein `git worktree` je Stand. Die Alternative,
-Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher, ist noch nicht entschieden
-(Abschnitt 10, Frage A). Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
+ein Verzeichnis `stands/<sha>/`. Gebaut ist derzeit ein `git worktree` je Stand. Entschieden sind
+Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher (Abschnitt 10, Punkt 4), noch
+nicht umgesetzt. Das Anlegen ist in einer Funktion gekapselt, ein Wechsel betrifft nur sie. (3) Grenzen per ENV: `MAX_REFS`, `CLEANUP_DAYS`, `MAX_DISK_MB`; der Stand von
 `DEFAULT_REF` bleibt immer.
 
 *Messung (Beispielrepo mit großen Bildern, 295 Commits, 63 MB je Stand, 20 Stände):* als Worktrees 1.247 MB (dicht) bzw. 751 MB
@@ -123,11 +122,11 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `CLEANUP_DAYS` | `7` | Stand ohne Aufruf nach so vielen Tagen löschen |
 | `MAX_DISK_MB` | `2048` | Obergrenze für `/data` (Klon und Stände) |
 | `FETCH_INTERVAL_SECS` | `30` | Refs höchstens so oft vom Remote holen |
-| `GIT_TOKEN_FILE` / `GIT_TOKEN` | leer | *später:* Token für private Repos über einen `GIT_ASKPASS`-Helfer, nie in der Remote-URL |
+| `GIT_TOKEN_FILE` | leer | Datei mit einem nur lesenden Token für private Repos; Git fragt es über `GIT_ASKPASS` ab (Helfer ist das Programm selbst), nie in URL, Konfiguration oder Log; nur https |
 | `ALLOWED_REFS` | leer | *später:* Regex gegen den Ref-Namen (z. B. `^(main\|feat/.*\|pr-[0-9]+)$`); ein Commit nur, wenn ein erlaubter Ref ihn enthält |
 | `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
 | `OVERLAY_DIR` | leer | *später:* nur lesend eingehängter Ordner, dessen Dateien beim Anlegen in jeden Stand kopiert werden (Konfigurationsdateien, die nicht im Repo liegen). Fremder Code im Stand kann sie lesen: nur Test-Zugangsdaten hineinlegen |
-| `RUNTIME` | `static` | *später:* `php` startet nginx und PHP-FPM im zweiten Container `web`, falls Frage B in Abschnitt 10 so entschieden wird; die PHP-Version kommt über den Image-Tag |
+| `PHP_FPM` | leer | `host:port` des Containers `web`; leer nur statische Dateien |
 
 ## 7. Sicherheit
 
@@ -141,61 +140,46 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Pfade | Kein `..` in der Anfrage; die aufgelöste Datei muss im Stand liegen (kanonischer Pfad), Symlinks aus dem Stand heraus werden nicht ausgeliefert. |
 | Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
+| Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
 | Suchmaschinen, Cache | `X-Robots-Tag: noindex, nofollow`, `/robots.txt` mit `Disallow: /`, `Cache-Control: no-store`. |
 
-## 8. Lieferumfang des Grundgerüsts
+## 8. Lieferumfang
 
 - `src/` (Rust), Tests in `tests/` (End-to-End gegen ein `file://`-Remote) und als Einheitentests.
-- `Dockerfile` (Cross-Build auf der Build-Plattform, Laufzeit Debian slim mit `git`, ohne Root).
+- `Dockerfile` (Cross-Build auf der Build-Plattform, Laufzeit Debian slim mit `git` und PHP-FPM, ohne Root).
 - `.github/workflows/ci.yml`: fmt, clippy, test; danach je Architektur ein Image-Bau auf einem
   passenden Runner (amd64, arm64) mit Smoke-Test (`scripts/smoke.sh`), ohne Push. Der Push nach GHCR
   (`:<kurzer sha>`, `:latest`, ein Multi-Arch-Manifest) läuft vorerst lokal nach grünen Smokes
   (`scripts/image-lokal.sh`).
-- `compose.example.yaml` mit `example.com` als Platzhalter.
+- `compose.example.yaml` (zwei Container) mit `example.com` als Platzhalter.
 
 ## 9. Reihenfolge danach
 
-(1) Token für private Repos (`GIT_TOKEN_FILE`, Askpass-Helfer, Kanarien-Test). (2) Je nach
-Antwort auf Frage B: zweiter Container `web` mit nginx und PHP-FPM. (3) `ALLOWED_REFS`,
-Statusseite, Webhook (optional, Punkt 7), `OVERLAY_DIR`. (4) Je nach Antwort auf Frage A:
-Zusammenlegung gleicher Dateien über harte Links. (5) Image-Push aus GitHub Actions.
+Erledigt: Token für private Repos und der zweite Container `web` mit PHP. Offen: (1) Verzeichnisse
+aus harten Links (Abschnitt 10, Punkt 4). (2) `ALLOWED_REFS`, Statusseite, Webhook (optional,
+Punkt 7), `OVERLAY_DIR`. (3) Image-Push aus GitHub Actions.
 
 <!--raw-typst #pagebreak()-->
 
 ## 10. Entscheidungen
 
-Ein Review mit acht Punkten wurde am 05.12.2026 angenommen. Die Punkte 1 bis 3 und 6 bis 8 gelten
-damit wie empfohlen. Bei den Punkten 4 und 5 widerspricht der danach erteilte Bauauftrag („je Stand
-ein Worktree“, Grundgerüst als ein Dienst) der Empfehlung des Reviews. Welcher Stand gilt, ist
-deshalb **nicht entschieden**, sondern als Frage an den Projektinhaber gestellt (unter der Tabelle).
-Gebaut ist bis zur Antwort der Stand des Bauauftrags.
+Ein Review mit acht Punkten wurde am 05.12.2026 angenommen. Die Punkte 4 und 5 widersprachen dem
+danach erteilten Bauauftrag und wurden dem Projektinhaber als Fragen gestellt; beide sind seit dem
+06.12.2026 wie empfohlen entschieden.
 
 | # | Punkt | Stand | Festlegung |
 |---|---|---|---|
 | 1 | Name | entschieden | `git-preview`, passt zu `?git=`. |
 | 2 | Alter Entwurf für einen Vorschau-Server im Repo einer Anwendung | entschieden | Wird geschlossen; dieses Projekt ersetzt ihn. Betrifft nicht dieses Repo. |
 | 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Kein zusätzliches Aufräumen des Klons. |
-| 4 | `git worktree` oder Verzeichnisse aus harten Links | **Frage A** | Review-Empfehlung: harte Links. Bauauftrag und gebaut: `git worktree` je Stand. |
-| 5 | Ein oder zwei Container | **Frage B** | Review-Empfehlung: zwei Container aus einem Image. Gebaut: ein Dienst, der statische Dateien selbst ausliefert. |
+| 4 | `git worktree` oder Verzeichnisse aus harten Links | entschieden 06.12. | Harte Links auf einen gemeinsamen Dateispeicher. Noch nicht umgesetzt; gebaut ist ein `git worktree` je Stand. Der Wechsel betrifft nur `Repo::ensure_stand`. |
+| 5 | Ein oder zwei Container | entschieden 06.12., umgesetzt | Zwei Container aus einem Image, sobald PHP oder ein Token dazukommt: `git-preview` mit Token, `web` mit PHP ohne Token. |
 | 6 | `OVERLAY_DIR` | entschieden | Bleibt als Einstellung (Abschnitt 6), noch nicht gebaut. |
 | 7 | Geschlossene PRs | entschieden | Anfangs ohne Webhook: Ein geschlossener PR verschwindet nach `CLEANUP_DAYS` ohne Aufruf oder früher über die Grenzen. Der Webhook bleibt als Option. |
 | 8 | Anwendungen, die Zugangsdaten eines Live-Systems bräuchten (z. B. Formulare) | entschieden | Sache des Betreibers: Er legt eigene Konfigurationsdateien über `OVERLAY_DIR` ein, nur für eigene Branches. Das Projekt selbst bringt keine Zugangsdaten mit. |
 
-**Frage A (Punkt 4): Wie entsteht ein Stand auf der Platte?**
+Zu Punkt 5 verworfen:
 
-- *Empfehlung:* Verzeichnisse aus harten Links auf einen gemeinsamen Dateispeicher. Gleiche Dateien
-  liegen nur einmal da: 20 Stände brauchen gemessen 186 bis 299 MB statt 751 bis 1.247 MB. Nachteil:
-  mehr eigener Code, Dateien in den Ständen müssen schreibgeschützt sein.
-- *Andere Möglichkeit:* `git worktree` je Stand, so wie gebaut. Einfach und von Git verwaltet, aber
-  jeder Stand belegt seinen vollen Platz; `MAX_DISK_MB` begrenzt das.
-- Ein Wechsel betrifft nur die Funktion, die einen Stand anlegt (`Repo::ensure_stand`).
-
-**Frage B (Punkt 5): Ein oder zwei Container?**
-
-- *Empfehlung:* zwei Container aus einem Image, sobald PHP oder ein Token für private Repos dazukommt:
-  ein Dienst, der das Token kennt, Refs holt und Stände anlegt, aber nie Code aus dem Repo ausführt,
-  und `web` (nginx, PHP-FPM) ohne Token mit nur lesendem Volume. Bis dahin reicht der gebaute eine
-  Dienst, weil er weder ein Token kennt noch Code ausführt.
 - *Andere Möglichkeit:* dauerhaft ein Container. Einfacher im Betrieb, aber Code aus einem PR könnte
   dann an das Token kommen.
 
