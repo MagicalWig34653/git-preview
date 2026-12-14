@@ -40,7 +40,15 @@ pub fn safe_for_token(url: &str) -> bool {
 }
 
 pub fn read(path: &std::path::Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read GIT_TOKEN_FILE: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        let hint = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                " (it must belong to the user git-preview runs as, uid 10001 in the image: chown 10001, chmod 600)"
+            }
+            _ => "",
+        };
+        format!("cannot read GIT_TOKEN_FILE: {e}{hint}")
+    })?;
     let token = text.trim();
     if token.is_empty() || token.contains(char::is_control) {
         return Err("GIT_TOKEN_FILE must hold exactly one non-empty line".into());

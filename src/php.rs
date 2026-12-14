@@ -21,6 +21,10 @@ pub struct Incoming<'a> {
     pub headers: &'a HeaderMap,
     pub peer: SocketAddr,
     pub body: Bytes,
+    /// cookie of git-preview itself, never passed on
+    pub preview_cookie: &'a str,
+    /// name prefixes of further cookies that are not passed on (logins of a reverse proxy)
+    pub hide_cookies: &'a [String],
 }
 
 /// `None` if PHP-FPM cannot be reached or answers with garbage (details only in the log).
@@ -90,11 +94,35 @@ fn params(script: &Script, req: &Incoming) -> Vec<(String, Vec<u8>)> {
         if values.is_empty() {
             continue;
         }
-        let sep: &[u8] = if name == header::COOKIE { b"; " } else { b", " };
+        let value = if name == header::COOKIE {
+            cookies(&values, req)
+        } else {
+            values.join(&b", "[..])
+        };
+        if value.is_empty() && name == header::COOKIE {
+            continue;
+        }
         let key = format!("HTTP_{}", name.as_str().to_ascii_uppercase().replace('-', "_"));
-        p.push((key, values.join(sep)));
+        p.push((key, value));
     }
     p
+}
+
+/// The cookies of the application: without the one of git-preview and without the login of the
+/// reverse proxy, which the previewed code could otherwise take over.
+fn cookies(values: &[&[u8]], req: &Incoming) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|v| v.split(|b| *b == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| {
+            let name = pair.split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
+            !pair.is_empty()
+                && name != req.preview_cookie.as_bytes()
+                && !req.hide_cookies.iter().any(|p| name.starts_with(p.as_bytes()))
+        })
+        .collect::<Vec<_>>()
+        .join(&b"; "[..])
 }
 
 /// CGI answer: header lines, an empty line, the body.

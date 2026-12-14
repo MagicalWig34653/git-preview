@@ -16,6 +16,7 @@ log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 dc() { docker compose -p "$PROJECT" -f compose.example.yaml -f "$TMP/override.yaml" "$@"; }
 cleanup() {
   [ -f "$TMP/override.yaml" ] && dc down -v --remove-orphans >/dev/null 2>&1 || true
+  docker volume rm "$PROJECT-token" >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -65,6 +66,19 @@ echo 'uid=', posix_getuid(), ' files_read=', $read, ' hits=', $hits ? implode(',
     ' clone=', file_exists('/data/repo.git') ? 'EXISTS' : 'absent',
     ' writable=', @file_put_contents(__DIR__ . '/x', 'x') === false ? 'no' : 'YES', "\n";
 PHP
+# runs inside the PHP container: what can repository code connect to?
+cat > "$TMP/work/reach.php" <<'PHP'
+<?php
+$open = [];
+foreach (explode(',', $_GET['hosts']) as $ip) {
+    if (@fsockopen($ip, (int) $_GET['port'], $e, $m, 2)) { $open[] = "host($ip)"; }
+}
+if (@fsockopen('1.1.1.1', 443, $e, $m, 2)) { $open[] = 'internet'; }
+$f = @fopen('http://git-preview:8080/?git=feat%2Fsmoke', 'r', false,
+    stream_context_create(['http' => ['ignore_errors' => true, 'follow_location' => 0, 'timeout' => 5]]));
+$back = $f ? explode(' ', stream_get_meta_data($f)['wrapper_data'][0])[1] : 'unreachable';
+echo 'open=', $open ? implode(',', $open) : 'none', ' git-preview=', $back, "\n";
+PHP
 g -C "$TMP/work" add . && g -C "$TMP/work" commit -q -m main
 g -C "$TMP/work" checkout -q -b feat/smoke
 echo '<?php echo "<h1>smoke feat, PHP computes ", 6 * 7, "</h1>\n";' > "$TMP/work/index.php"
@@ -74,6 +88,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=remote -addext subje
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
 cp scripts/smoke-remote.py "$TMP/"
 chmod -R a+rX "$TMP"
+# the token file exactly as the README says: mode 0600, owned by the uid git-preview runs as
+chmod 600 "$TMP/git_token"
+own() { docker run --rm --platform "$PLATFORM" --user 0 --entrypoint chown -v "$TMP:/t" "$IMAGE" "$1" "/t/$2"; }
+own 10001 git_token
+# something listening on the Docker host itself, which `web` must not reach
+HOST_PORT=$((20000 + RANDOM % 20000))
 
 # the example file as it is shipped; only image, platform, test remote and a local port differ
 cat > "$TMP/override.yaml" <<EOF
@@ -99,6 +119,11 @@ services:
     volumes: ["$TMP:/smoke:ro"]
     networks: [remote]
     healthcheck: { test: [CMD, nc, -z, 127.0.0.1, "443"], interval: 1s, retries: 90 }
+  hostsvc:
+    image: python:3.13-alpine
+    command: [python, -m, http.server, "$HOST_PORT", --directory, /tmp]
+    network_mode: host
+    healthcheck: { test: [CMD, nc, -z, 127.0.0.1, "$HOST_PORT"], interval: 1s, retries: 30 }
 secrets:
   git_token:
     file: $TMP/git_token
@@ -115,6 +140,7 @@ log "image $IMAGE platform $PLATFORM (architecture $arch)"
 
 fail() { echo "SMOKE FAILED: $*" >&2; dc logs >&2 || true; exit 1; }
 dc up -d --wait remote >/dev/null 2>&1 || fail "test remote"
+dc up -d --wait hostsvc >/dev/null 2>&1 || fail "host service"
 dc up -d git-preview web >/dev/null 2>&1 || fail "compose up"
 PORT=$(dc port git-preview 8080 | sed 's/.*://')
 BASE="http://127.0.0.1:$PORT"
@@ -153,6 +179,28 @@ mounts=$(docker inspect "$web_id" --format '{{range .Mounts}}{{.Destination}}:{{
 log "mounts of web        -> $mounts"
 [ "$mounts" = '/data/stands:false ' ] || fail "web may only mount the states, read-only"
 if dc exec -T web getent hosts remote >/dev/null; then fail "web reaches the repository host"; fi
+# repository code connects neither to the Docker host, the internet, nor back into git-preview
+hosts=$(dc exec -T hostsvc ip -4 -o addr | awk '$2 != "lo" { sub("/.*", "", $4); print $4 }' | paste -sd, -)
+[ -n "$hosts" ] || fail "control: no address of the Docker host"
+reach=$(curl -fsS "$BASE/reach.php?hosts=$hosts&port=$HOST_PORT") || fail "reach"
+log "reach.php in web     -> $reach"
+[ "$reach" = "open=none git-preview=403" ] || fail "repository code reaches further than it should"
+# The same rule on a Linux file system for certain (the macOS file sharing does not enforce owners):
+# a token file of mode 0600 is read only by its owner
+VOLUME="$PROJECT-token"
+as_root() { docker run --rm --platform "$PLATFORM" --user 0 --entrypoint sh -v "$VOLUME:/s" "$IMAGE" -c "$1"; }
+start() { # a few seconds are enough: with an unreachable remote the service would keep running
+  docker run --rm --platform "$PLATFORM" --entrypoint timeout -e REPO_URL=https://example.invalid/site.git \
+    -e GIT_TOKEN_FILE=/s/token -e DATA_DIR=/tmp/data -v "$VOLUME:/s:ro" "$IMAGE" 5 git-preview 2>&1 || true
+}
+docker volume create "$VOLUME" >/dev/null
+as_root 'printf "x\n" > /s/token && chmod 600 /s/token && chown 10001 /s/token'
+out=$(start)
+echo "$out" | grep -q 'listening on' || fail "token file 0600 of uid 10001 not accepted: $out"
+as_root 'chown 0 /s/token'
+out=$(start)
+echo "$out" | grep -q 'chown 10001' || fail "no refusal and hint for a token file of another user: $out"
+log "token file           -> 0600 of uid 10001 works, of root: refused with a hint"
 # nor in the log or the data volume (the image is built before this token exists)
 if dc logs 2>/dev/null | grep -F "$TOKEN" >/dev/null; then fail "token in a log"; fi
 if dc exec -T git-preview grep -rq "$TOKEN" /data; then fail "token in the data volume"; fi

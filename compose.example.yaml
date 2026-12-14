@@ -37,7 +37,8 @@ services:
     # no `environment`, no `secrets`, and never the `data` volume: only the states, read-only
     volumes:
       - stands:/data/stands:ro
-    # internal network: previewed PHP code reaches neither the internet nor your proxy network
+    # previewed PHP code reaches neither the internet, the Docker host nor your proxy network.
+    # WARNING: any further network here gives every branch access to everything in that network.
     networks: [php]
     read_only: true
     tmpfs: [/tmp]
@@ -61,3 +62,7 @@ networks:
     external: true
   php:
     internal: true
+    # `internal` alone still leaves the Docker host reachable through the bridge address; `isolated`
+    # gives the host no address in this network (Docker Engine 28 or later)
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

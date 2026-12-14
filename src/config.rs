@@ -19,7 +19,18 @@ pub struct Config {
     pub git_token_file: Option<PathBuf>,
     /// `host:port` of PHP-FPM; unset = static files only, PHP source is never served
     pub php_fpm: Option<String>,
+    /// name prefixes of cookies PHP never sees: [`LOGIN_COOKIES`] plus `PHP_HIDE_COOKIES`
+    pub php_hide_cookies: Vec<String>,
 }
+
+/// Session cookies of common login proxies.
+const LOGIN_COOKIES: [&str; 5] = [
+    "_oauth2_proxy",
+    "_forward_auth",
+    "authelia_session",
+    "authentik_",
+    "CF_Authorization",
+];
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
@@ -52,6 +63,12 @@ impl Config {
         Ok(Config {
             git_token_file,
             php_fpm: get("PHP_FPM").filter(|v| !v.is_empty()),
+            php_hide_cookies: LOGIN_COOKIES
+                .into_iter()
+                .chain(s("PHP_HIDE_COOKIES", "").split(',').map(str::trim))
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect(),
             repo_url,
             data_dir: PathBuf::from(s("DATA_DIR", "/data")),
             listen: s("LISTEN", "0.0.0.0:8080"),
