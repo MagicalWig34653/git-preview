@@ -21,13 +21,18 @@ yourself from the `Dockerfile`:
 docker build -t ghcr.io/magicalwig34653/git-preview:latest .
 ```
 
-Then copy [`compose.example.yaml`](compose.example.yaml) to `compose.yaml`, set `REPO_URL` to your
-repository and start it:
+Then, with Docker Engine 28 or later:
+
+1. Copy [`compose.example.yaml`](compose.example.yaml) to `compose.yaml` and set `REPO_URL` to your
+   repository.
+2. Private repository: create the token file **before** the first start (next section). Public
+   repository: remove `GIT_TOKEN_FILE` and both `secrets` blocks.
+3. Start it:
 
 ```sh
-cp compose.example.yaml compose.yaml   # then edit REPO_URL in compose.yaml
+cp compose.example.yaml compose.yaml   # step 1, then edit compose.yaml
 docker network create proxy            # once; skip if your reverse proxy already has this network
-docker compose up -d                   # uses compose.yaml
+docker compose up -d                   # step 3, after the token file exists
 ```
 
 - The service listens on port 8080 **inside** the Docker network `proxy` and publishes no port on
@@ -43,18 +48,19 @@ docker compose up -d                   # uses compose.yaml
 
 Create a token that can only **read** this one repository (GitHub: fine-grained personal access token
 with *Contents: read*, plus *Pull requests: read* for `?git=pr-<n>`). Put it into the file `git_token`
-next to `compose.yaml`; `git-preview` runs as uid 10001 and must be able to read it:
+next to `compose.yaml`. `git-preview` runs as uid 10001, so the file belongs to that uid and nobody
+else needs to read it (mode 0600):
 
 ```sh
 ( umask 077; cat > git_token )          # paste the token, then Ctrl-D
 sudo chown 10001 git_token
 ```
 
+If it cannot be read, `git-preview` does not start and says so.
+
 `compose.example.yaml` mounts it as a Docker secret into `git-preview` only. The token is not part of
 the image and is never written to the Git configuration, the volumes, the log or a page; it is only
 sent over https to the host of `REPO_URL`. The file is read each time Git asks, so a new token written into it needs no restart.
-For a public repository remove `GIT_TOKEN_FILE` and both `secrets` blocks.
-
 ## PHP: two containers, one image
 
 | Container | Does | Has |
@@ -63,8 +69,19 @@ For a public repository remove `GIT_TOKEN_FILE` and both `secrets` blocks.
 | `web` | runs PHP (PHP-FPM 8.4 with curl, gd, mbstring, xml) | no token, no clone, only the states, read-only |
 
 - `PHP_FPM=web:9000` switches PHP on. Without it only static files are served. Files ending in `.php`, `.phtml`, `.phar` or `.php5` and the like are never shown as source (other names, e.g. `.inc`, are ordinary files).
-- `web` is on an internal network: previewed code cannot reach the internet or your proxy network.
-  If your pages must call other services, add a network to `web` on purpose.
+- `web` is on an internal network without a host address
+  (`gateway_mode_ipv4: isolated`; `internal: true` alone would leave the Docker host reachable):
+  previewed code cannot reach the internet, the host or your proxy network. An existing installation
+  needs `docker compose down` once so that the network is created anew.
+- `git-preview` shares that network, but answers nothing from the address of the `PHP_FPM` host
+  (403): there is no login inside, so a branch could otherwise select and read any other state.
+  Loopback is exempt. Do not run your reverse proxy on the same address as PHP-FPM.
+- **Warning:** every further network you add to `web` gives each branch and pull request access to
+  everything in it (databases, internal services, the internet). Do it only on purpose, and never the
+  proxy network.
+- Cookies: PHP gets neither the cookie of `git-preview` nor the session cookie of common login proxies
+  (names starting with `_oauth2_proxy`, `_forward_auth`, `authelia_session`, `authentik_`,
+  `CF_Authorization`). Add yours with `PHP_HIDE_COOKIES`.
 - Nothing is writable except `/tmp` (sessions, uploads). No database, no Composer, no build step,
   no URL rewriting (`.htaccess`, front controller).
 - `Authorization: Basic` (the login of your reverse proxy) is not passed on to PHP.
@@ -91,6 +108,7 @@ The cookie holds the full commit id, so a link shows a fixed state. After a new 
 | `REPO_URL` | required | repository URL without credentials (refused otherwise) |
 | `GIT_TOKEN_FILE` | empty | file with a read-only token for a private repository; needs an https `REPO_URL` |
 | `PHP_FPM` | empty | `host:port` of the PHP-FPM container; empty = static files only |
+| `PHP_HIDE_COOKIES` | empty | further cookie name prefixes (comma separated) that PHP never sees, e.g. the session cookie of your login |
 | `DATA_DIR` | `/data` | working directory (volume) |
 | `LISTEN` | `0.0.0.0:8080` | listen address |
 | `DEFAULT_REF` | `main` | branch served without cookie; its state is always kept |

@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 7, Stand 07.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Fassung 8, Stand 14.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
@@ -127,6 +127,7 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
 | `OVERLAY_DIR` | leer | *später:* nur lesend eingehängter Ordner, dessen Dateien beim Anlegen in jeden Stand kopiert werden (Konfigurationsdateien, die nicht im Repo liegen). Fremder Code im Stand kann sie lesen: nur Test-Zugangsdaten hineinlegen |
 | `PHP_FPM` | leer | `host:port` des Containers `web`; leer nur statische Dateien |
+| `PHP_HIDE_COOKIES` | leer | weitere Cookie-Namensanfänge (mit Komma), die PHP nie bekommt |
 
 ## 7. Sicherheit
 
@@ -141,6 +142,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
+| Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES` ergänzt). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |
 | Suchmaschinen, Cache | `X-Robots-Tag: noindex, nofollow`, `/robots.txt` mit `Disallow: /`, `Cache-Control: no-store`. |
 
 ## 8. Lieferumfang
