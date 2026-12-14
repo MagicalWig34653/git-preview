@@ -9,6 +9,7 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -47,8 +48,31 @@ pub async fn app(cfg: Config) -> Result<Router, String> {
         .route("/_preview/health", get(|| async { "ok" }))
         .route("/robots.txt", get(|| async { "User-agent: *\nDisallow: /\n" }))
         .fallback(handle)
+        .layer(axum::middleware::from_fn_with_state(shared.clone(), refuse_php_host))
         .layer(axum::middleware::map_response(no_index))
         .with_state(shared))
+}
+
+/// The PHP container runs repository code and there is no login in here, so nothing from its
+/// address is answered: otherwise a branch could call back in and read any other state. Loopback is
+/// exempt (health check, PHP-FPM on the same machine).
+async fn refuse_php_host(
+    State(app): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = peer.ip().to_canonical();
+    if let Some(addr) = &app.cfg.php_fpm
+        && !peer.is_loopback()
+        && tokio::net::lookup_host(addr)
+            .await
+            .is_ok_and(|mut all| all.any(|a| a.ip().to_canonical() == peer))
+    {
+        tracing::warn!("refused a request from the PHP_FPM host {peer}");
+        return page(StatusCode::FORBIDDEN, Msg::Unsupported, &app.cfg.ref_param);
+    }
+    next.run(req).await
 }
 
 async fn no_index(mut res: Response) -> Response {
@@ -99,6 +123,8 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
                 headers: &headers,
                 peer,
                 body,
+                preview_cookie: &app.cfg.cookie_name,
+                hide_cookies: &app.cfg.php_hide_cookies,
             };
             match php::run(addr, script, incoming).await {
                 Some(res) => res,

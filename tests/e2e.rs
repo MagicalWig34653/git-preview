@@ -143,7 +143,14 @@ impl Server {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-preview"));
         cmd.env("REPO_URL", url)
             .env("DATA_DIR", data.path())
-            .env("LISTEN", format!("127.0.0.1:{port}"))
+            // LISTEN_IP is for the tests only, the program does not read it
+            .env(
+                "LISTEN",
+                format!(
+                    "{}:{port}",
+                    extra.iter().find(|e| e.0 == "LISTEN_IP").map_or("127.0.0.1", |e| e.1)
+                ),
+            )
             .env("FETCH_INTERVAL_SECS", "0")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdout(log.try_clone().unwrap())
@@ -870,8 +877,17 @@ fn php_fpm_binary() -> PathBuf {
 
 impl PhpFpm {
     fn start() -> PhpFpm {
+        PhpFpm::start_on("127.0.0.1".parse().unwrap())
+    }
+
+    fn start_on(ip: std::net::IpAddr) -> PhpFpm {
         let tmp = TempDir::new().unwrap();
-        let addr = format!("127.0.0.1:{}", free_port());
+        let port = std::net::TcpListener::bind((ip, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("{ip}:{port}");
         let conf = tmp.path().join("fpm.conf");
         std::fs::write(
             &conf,
@@ -915,6 +931,16 @@ fn php_remote(outside: &str) -> Remote {
     git(work, &["checkout", "-q", "main"]);
     write(work, "index.php", b"<?php echo 'php main ', 6 * 7;");
     write(work, "echo.php", ECHO_PHP);
+    write(work, "cookies.php", b"<?php echo $_SERVER['HTTP_COOKIE'] ?? 'none';");
+    // branch code calling back into git-preview
+    write(
+        work,
+        "call.php",
+        br#"<?php
+$f = fopen($_GET['u'], 'r', false, stream_context_create(['http' => ['ignore_errors' => true, 'follow_location' => 0]]));
+echo stream_get_meta_data($f)['wrapper_data'][0], "\\n", stream_get_contents($f);
+"#,
+    );
     write(work, "go.php", b"<?php header('Location: /echo.php');");
     write(work, "lib.phtml", b"<?php /* marker-source */");
     write(work, "upper.PHP", b"<?php /* marker-source */");
@@ -1034,4 +1060,103 @@ async fn php_container_down_gives_neutral_503() {
     let b = body(r).await;
     assert!(b.contains("not available right now") && !b.contains(&addr), "{b}");
     assert!(body(s.get("/style.css", None).await).await.contains("body{}"));
+}
+
+/// An address of this machine that is not loopback: stands in for the address of the `web` container.
+fn lan_ip() -> std::net::IpAddr {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // no packet is sent; this only asks which local address would be used
+    s.connect("192.0.2.1:9").expect("these tests need a network interface");
+    s.local_addr().unwrap().ip()
+}
+
+#[tokio::test]
+async fn branch_code_in_the_php_container_cannot_call_back_in() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let ip = lan_ip();
+    let fpm = PhpFpm::start_on(ip);
+    let s = Server::start(&remote, &[("PHP_FPM", &fpm.addr), ("LISTEN_IP", "0.0.0.0")]).await;
+    let port = s.base.rsplit(':').next().unwrap();
+
+    // from the address of the PHP container nothing is answered: no state, no cookie, no file
+    for target in ["/?git=feat%2Fmenu", "/", "/style.css"] {
+        let url = format!("http://{ip}:{port}{target}");
+        let url: String = form_urlencoded::byte_serialize(url.as_bytes()).collect();
+        let called = body(s.get(&format!("/call.php?u={url}"), None).await).await;
+        assert!(called.starts_with("HTTP/1.1 403"), "{target}: {called}");
+        assert!(
+            !called.contains("body{}") && !called.contains("php main"),
+            "{target}: {called}"
+        );
+    }
+    // everyone else (the reverse proxy) is served as before
+    assert_eq!(body(s.get("/", None).await).await, "php main 42");
+}
+
+#[tokio::test]
+async fn cookies_of_the_login_and_of_git_preview_do_not_reach_php() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let fpm = PhpFpm::start();
+    let s = Server::start(
+        &remote,
+        &[("PHP_FPM", &fpm.addr), ("PHP_HIDE_COOKIES", "my_login, other")],
+    )
+    .await;
+    let main = s.select("main").await;
+    let cookies = format!(
+        "_oauth2_proxy=a; _oauth2_proxy_1=b; authelia_session=c; authentik_proxy_x=d; CF_Authorization=e; \
+         _forward_auth=f; my_login=g; PHPSESSID=keep; {main}; app=1"
+    );
+    assert_eq!(
+        body(s.get("/cookies.php", Some(&cookies)).await).await,
+        "PHPSESSID=keep; app=1"
+    );
+    assert_eq!(body(s.get("/cookies.php", Some("my_login=g")).await).await, "none");
+}
+
+#[tokio::test]
+async fn git_does_not_follow_a_redirect_when_it_has_a_token() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let elsewhere = serve(axum::Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_FOUND }
+    }))
+    .await;
+    let origin = serve(axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let to = format!("{elsewhere}{uri}");
+        async move { axum::response::Redirect::temporary(&to) }
+    }))
+    .await;
+    let (_t, file) = token_file(TOKEN);
+    let s = Server::start_url(&format!("{origin}/remote.git"), &[("GIT_TOKEN_FILE", &file)]).await;
+    assert_eq!(s.get("/", None).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "Git followed the redirect");
+}
+
+#[tokio::test]
+async fn token_file_needs_only_0600_and_an_unreadable_one_says_what_to_do() {
+    let remote = Remote::new();
+    let url = private_http(&remote).await;
+    let (_t, file) = token_file(TOKEN);
+    let mode = |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o600);
+    let s = Server::start_url(&url, &[("GIT_TOKEN_FILE", &file)]).await;
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+    mode(0o000);
+    // root reads it anyway; the real `chown` case runs in scripts/smoke.sh
+    if std::fs::read(&file).is_err() {
+        let (ok, out) = run_once(&[], &[("REPO_URL", &url), ("GIT_TOKEN_FILE", &file)]);
+        assert!(!ok && out.contains("chown") && !out.contains(TOKEN), "{out}");
+    }
 }
