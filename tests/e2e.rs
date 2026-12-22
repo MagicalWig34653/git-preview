@@ -451,6 +451,37 @@ async fn cleanup_days_removes_stands_without_access() {
 }
 
 #[tokio::test]
+async fn stands_without_state_entry_are_adopted_at_startup_and_removed() {
+    let remote = Remote::new();
+    let mut old = Server::start(&remote, &[]).await;
+    old.select("feat%2Fmenu").await;
+    assert!(old.stands().contains(&remote.feat));
+    old.child.kill().unwrap();
+    old.child.wait().unwrap();
+    std::fs::remove_file(old.data.path().join("state.json")).unwrap();
+    let data = old.data.path().to_str().unwrap();
+    let s = Server::start(&remote, &[("DATA_DIR", data), ("MAX_REFS", "2")]).await;
+    s.select("pr-12").await;
+    let st = old.stands();
+    assert!(!st.contains(&remote.feat), "feat must give way: {st:?}");
+    assert!(st.contains(&remote.pr) && st.contains(&remote.main), "{st:?}");
+}
+
+#[tokio::test]
+async fn stand_without_state_entry_is_adopted_when_selected_and_removed() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("MAX_REFS", "2")]).await;
+    s.get("/", None).await; // main
+    // a directory the running process has no entry for (build cut off before it was recorded)
+    write(s.data.path(), &format!("stands/{}/index.html", remote.pr), b"left over");
+    s.select("pr-12").await;
+    s.select("feat%2Fmenu").await;
+    let st = s.stands();
+    assert!(!st.contains(&remote.pr), "pr must give way: {st:?}");
+    assert!(st.contains(&remote.feat) && st.contains(&remote.main), "{st:?}");
+}
+
+#[tokio::test]
 async fn max_disk_rejects_stand_that_does_not_fit() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[("MAX_DISK_MB", "2")]).await;
