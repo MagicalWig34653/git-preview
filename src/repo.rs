@@ -33,7 +33,9 @@ pub struct Repo {
     stands_dir: PathBuf,
     state_file: PathBuf,
     /// serialises all writing Git work (fetch, building and removing stands)
-    git_lock: Mutex<Fetch>,
+    git_lock: Mutex<()>,
+    /// written only while `git_lock` is held, but readable without it
+    fetched: SyncMutex<Fetch>,
     state: SyncMutex<State>,
     auth: Option<Auth>,
 }
@@ -89,7 +91,8 @@ impl Repo {
             git_dir,
             stands_dir,
             state_file,
-            git_lock: Mutex::new(Fetch::default()),
+            git_lock: Mutex::new(()),
+            fetched: SyncMutex::new(Fetch::default()),
             state: SyncMutex::new(state),
             auth,
             cfg,
@@ -142,10 +145,10 @@ impl Repo {
 
     /// `?git=`: resolve against the remote refs and make sure the stand exists.
     pub async fn select(&self, input: &RefInput) -> Result<String, Error> {
-        let mut f = self.git_lock.lock().await;
-        self.fetch(&mut f).await;
+        let _git = self.git_lock.lock().await;
+        self.fetch().await;
         let sha = self.resolve(input).await?;
-        self.ensure_and_cleanup(&mut f, &sha).await?;
+        self.ensure_and_cleanup(&sha, self.default_sha().as_deref()).await?;
         Ok(sha)
     }
 
@@ -158,40 +161,59 @@ impl Repo {
                 return Ok(sha.to_string());
             }
             // stand was cleaned up: bring it back if the commit is still reachable
-            let mut f = self.git_lock.lock().await;
+            let _git = self.git_lock.lock().await;
             if self.resolve(&RefInput::Commit(sha.to_string())).await.is_ok() {
-                self.ensure_and_cleanup(&mut f, sha).await?;
+                self.ensure_and_cleanup(sha, self.default_sha().as_deref()).await?;
                 return Ok(sha.to_string());
             }
         }
         self.default_stand().await
     }
 
-    /// Fetches and creates the default stand; also used at startup.
+    /// Fetches and creates the default stand; also used at startup. Does not wait for other Git
+    /// work if the stand is there and no fetch is due.
     pub async fn default_stand(&self) -> Result<String, Error> {
-        let mut f = self.git_lock.lock().await;
-        if !self.fetch_due(&f)
-            && let Some(sha) = f.default_sha.clone().filter(|s| self.stand_dir(s).is_dir())
-        {
-            drop(f);
-            self.touch(&sha);
+        if let Some(sha) = self.current_default() {
             return Ok(sha);
         }
-        self.fetch(&mut f).await;
+        let _git = self.git_lock.lock().await;
+        // whoever held the lock may have built it meanwhile
+        if let Some(sha) = self.current_default() {
+            return Ok(sha);
+        }
+        self.fetch().await;
         let sha = self
             .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
             .await
             .map_err(|_| Error::Unavailable)?;
-        f.default_sha = Some(sha.clone());
-        self.ensure_and_cleanup(&mut f, &sha).await?;
+        // published only once the stand exists: until then visitors keep getting the old one
+        self.ensure_and_cleanup(&sha, Some(&sha)).await?;
+        self.fetched.lock().unwrap().default_sha = Some(sha.clone());
         Ok(sha)
+    }
+
+    /// The default stand, if it is there and no fetch is due.
+    fn current_default(&self) -> Option<String> {
+        let sha = {
+            let f = self.fetched.lock().unwrap();
+            if self.fetch_due(&f) {
+                return None;
+            }
+            f.default_sha.clone()
+        }
+        .filter(|s| self.stand_dir(s).is_dir())?;
+        self.touch(&sha);
+        Some(sha)
+    }
+
+    fn default_sha(&self) -> Option<String> {
+        self.fetched.lock().unwrap().default_sha.clone()
     }
 
     /// Periodic cleanup (days, count, disk) without creating anything.
     pub async fn cleanup(&self) {
-        let f = self.git_lock.lock().await;
-        let default = f.default_sha.clone();
-        self.cleanup_locked(default.as_deref(), None).await;
+        let _git = self.git_lock.lock().await;
+        self.cleanup_locked(self.default_sha().as_deref(), None).await;
     }
 
     fn fetch_due(&self, f: &Fetch) -> bool {
@@ -199,11 +221,15 @@ impl Repo {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(self.cfg.fetch_interval_secs))
     }
 
-    async fn fetch(&self, f: &mut Fetch) {
-        if !self.fetch_due(f) {
-            return;
+    /// Only call while holding `git_lock`.
+    async fn fetch(&self) {
+        {
+            let mut f = self.fetched.lock().unwrap();
+            if !self.fetch_due(&f) {
+                return;
+            }
+            f.last = Some(Instant::now());
         }
-        f.last = Some(Instant::now());
         if self
             .git(&[
                 "fetch",
@@ -254,12 +280,11 @@ impl Repo {
         Ok(sha)
     }
 
-    async fn ensure_and_cleanup(&self, f: &mut Fetch, sha: &str) -> Result<(), Error> {
+    async fn ensure_and_cleanup(&self, sha: &str, default: Option<&str>) -> Result<(), Error> {
         let created = self.ensure_stand(sha).await?;
         self.touch(sha);
         if created {
-            let default = f.default_sha.clone();
-            self.cleanup_locked(default.as_deref(), Some(sha)).await;
+            self.cleanup_locked(default, Some(sha)).await;
             if !self.stand_dir(sha).is_dir() {
                 return Err(Error::Full);
             }

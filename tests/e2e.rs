@@ -436,7 +436,11 @@ async fn visitor_without_cookie_does_not_wait_for_another_stand_being_built() {
     std::fs::write(&hook, script).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let config = tmp.path().join("gitconfig");
-    std::fs::write(&config, format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display())).unwrap();
+    std::fs::write(
+        &config,
+        format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
+    )
+    .unwrap();
     let env = [
         ("FETCH_INTERVAL_SECS", "3600"),
         ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
