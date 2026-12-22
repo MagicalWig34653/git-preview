@@ -7,6 +7,7 @@ use crate::refs::{RefInput, is_full_sha};
 use crate::state::{StandInfo, State, eviction_order, expired};
 use crate::{stand, token};
 use std::collections::HashSet;
+use std::collections::btree_map::Entry;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -93,6 +94,15 @@ impl Repo {
             auth,
             cfg,
         };
+        // stands left without an entry (state.json lost, or the process stopped before saving)
+        for e in std::fs::read_dir(&repo.stands_dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if let Some(sha) = name.to_str().filter(|n| is_full_sha(n))
+                && e.file_type().is_ok_and(|t| t.is_dir())
+            {
+                repo.adopt(sha);
+            }
+        }
         if !repo.git_dir.join("HEAD").exists() {
             repo.init_bare()
                 .await
@@ -260,6 +270,7 @@ impl Repo {
     /// Makes sure `stands/<sha>` exists. Returns true if it was created now.
     async fn ensure_stand(&self, sha: &str) -> Result<bool, Error> {
         if self.stand_dir(sha).is_dir() {
+            self.adopt(sha);
             return Ok(false);
         }
         let listing = self
@@ -305,6 +316,22 @@ impl Repo {
             "--stdin",
         ];
         let _ = self.output(&args, Some(blobs.join("\n") + "\n")).await;
+    }
+
+    /// Gives a stand directory without a `state.json` entry one, dated now, so that cleanup and
+    /// the disk limit can remove it.
+    fn adopt(&self, sha: &str) {
+        let t = now();
+        let info = StandInfo {
+            created: t,
+            last_access: t,
+        };
+        match self.state.lock().unwrap().stands.entry(sha.to_string()) {
+            Entry::Vacant(e) => e.insert(info),
+            Entry::Occupied(_) => return,
+        };
+        self.save();
+        tracing::info!(stand = sha, "stand without entry adopted");
     }
 
     async fn remove_stand(&self, sha: &str) {
