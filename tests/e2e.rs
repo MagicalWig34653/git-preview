@@ -422,6 +422,47 @@ async fn new_push_is_picked_up_on_next_selection() {
 }
 
 #[tokio::test]
+async fn visitor_without_cookie_does_not_wait_for_another_stand_being_built() {
+    let remote = Remote::new();
+    let tmp = TempDir::new().unwrap();
+    let (gate, started) = (tmp.path().join("gate"), tmp.path().join("started"));
+    // the remote answers slowly once the gate file exists
+    let hook = tmp.path().join("hook.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{}' ]; then touch '{}'; sleep 5; fi\nexec \"$@\"\n",
+        gate.display(),
+        started.display()
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = tmp.path().join("gitconfig");
+    std::fs::write(&config, format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display())).unwrap();
+    let env = [
+        ("FETCH_INTERVAL_SECS", "3600"),
+        ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
+    ];
+    let s = Server::start(&remote, &env).await;
+    std::fs::write(&gate, "").unwrap();
+
+    let url = format!("{}/?git=big", s.base);
+    let client = s.client.clone();
+    let slow = tokio::spawn(async move { client.get(url).send().await.unwrap().status() });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "slow fetch did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let t = Instant::now();
+    assert_eq!(body(s.get("/", None).await).await, "<h1>main v1</h1>");
+    let waited = t.elapsed();
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+    assert!(!slow.is_finished(), "the other stand was already built");
+    assert_eq!(slow.await.unwrap(), StatusCode::FOUND);
+    assert!(s.stands().contains(&remote.big));
+}
+
+#[tokio::test]
 async fn max_refs_evicts_least_recently_used_but_keeps_default() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[("MAX_REFS", "2")]).await;
