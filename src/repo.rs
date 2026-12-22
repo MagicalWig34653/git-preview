@@ -81,8 +81,6 @@ impl Repo {
             .await
             .map_err(|e| format!("cannot create {}: {e}", stands_dir.display()))?;
         stand::prepare(&stands_dir).map_err(|e| format!("cannot prepare {}: {e}", stands_dir.display()))?;
-        // registrations of the version with `git worktree`
-        let _ = tokio::fs::remove_dir_all(git_dir.join("worktrees")).await;
         let state = std::fs::read(&state_file)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())

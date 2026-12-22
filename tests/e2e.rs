@@ -634,17 +634,19 @@ async fn files_of_a_stand_are_fetched_in_one_batch() {
 }
 
 #[tokio::test]
-async fn worktree_stands_of_an_older_version_are_rebuilt() {
+async fn leftovers_of_interrupted_builds_are_removed_at_startup() {
     let remote = Remote::new();
     let data = TempDir::new().unwrap();
-    let old = format!("stands/{}", remote.main);
-    write(data.path(), &format!("{old}/index.html"), b"old worktree");
-    write(data.path(), &format!("{old}/.git"), b"gitdir: /nowhere");
+    let new = format!("stands/.new-{}-0", remote.main);
+    let old = format!("stands/.old-{}", remote.main);
+    write(data.path(), &format!("{new}/index.html"), b"half built");
+    write(data.path(), &format!("{old}/index.html"), b"half removed");
     // not ours (e.g. the root of a freshly mounted disk): left alone
     write(data.path(), "stands/lost+found", b"keep");
     let s = Server::start(&remote, &[("DATA_DIR", data.path().to_str().unwrap())]).await;
     assert_eq!(body(s.get("/", None).await).await, "<h1>main v1</h1>");
-    assert!(!data.path().join(&old).join(".git").exists());
+    assert!(!data.path().join(&new).exists());
+    assert!(!data.path().join(&old).exists());
     assert!(data.path().join("stands/lost+found").is_file());
 }
 

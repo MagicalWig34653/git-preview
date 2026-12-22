@@ -3,7 +3,6 @@
 //! `stands/` because hard links work only within one volume. All stored files are read-only: a
 //! write would change every stand that links the file. Contents are the blobs as committed
 //! (`.gitattributes` conversions are not applied).
-use crate::refs::is_full_sha;
 use crate::repo::Error;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -187,16 +186,13 @@ pub fn remove(stands: &Path, sha: &str) {
     }
 }
 
-/// Run at startup: creates the store and removes what an interrupted build left. Without a store
-/// the directory is from the version with `git worktree`; its stands are dropped and come back on
-/// the next request.
+/// Run at startup: creates the store and removes what an interrupted build left.
 pub fn prepare(stands: &Path) -> std::io::Result<()> {
-    let old_layout = !stands.join(STORE).is_dir();
     for e in fs::read_dir(stands)?.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
         // only our own names: anything else in the directory is left alone
-        if (old_layout && is_full_sha(&name)) || name.starts_with(".new-") || name.starts_with(".old-") {
+        if name.starts_with(".new-") || name.starts_with(".old-") {
             fs::remove_dir_all(e.path())?;
         }
     }
