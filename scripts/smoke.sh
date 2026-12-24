@@ -79,6 +79,10 @@ $f = @fopen('http://git-preview:8080/?git=feat%2Fsmoke', 'r', false,
 $back = $f ? explode(' ', stream_get_meta_data($f)['wrapper_data'][0])[1] : 'unreachable';
 echo 'open=', $open ? implode(',', $open) : 'none', ' git-preview=', $back, "\n";
 PHP
+# what repository code sees of the request headers
+echo '<?php echo json_encode(array_filter($_SERVER, fn($k) => str_starts_with($k, "HTTP_"), ARRAY_FILTER_USE_KEY)), "\n";' \
+  > "$TMP/work/headers.php"
+mkdir "$TMP/work/sub" && echo '<p>sub</p>' > "$TMP/work/sub/index.html"
 g -C "$TMP/work" add . && g -C "$TMP/work" commit -q -m main
 g -C "$TMP/work" checkout -q -b feat/smoke
 echo '<?php echo "<h1>smoke feat, PHP computes ", 6 * 7, "</h1>\n";' > "$TMP/work/index.php"
@@ -166,6 +170,12 @@ echo "$feat" | grep -q 'smoke feat, PHP computes 42' || fail "PHP of the branch"
 [ "$(curl -fsS "$BASE/style.css")" = 'body{}' ] || fail "static file"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/?git=..%2Fx")" = 400 ] || fail "invalid ref"
 
+seen=$(curl -fsS -H 'Cf-Access-Jwt-Assertion: proxy-login' -H 'X-Forwarded-Access-Token: proxy-login' \
+  -H 'X-App: keep' "$BASE/headers.php") || fail "headers"
+if echo "$seen" | grep -q proxy-login; then fail "login header of the proxy reaches PHP: $seen"; fi
+echo "$seen" | grep -q '"HTTP_X_APP":"keep"' || fail "control: application header lost"
+[ "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/sub")" = "301 $BASE/sub/" ] || fail "folder without slash"
+
 # the token must stay out of reach of the PHP container
 dc exec -T git-preview grep -q "$TOKEN" /run/secrets/git_token || fail "control: git-preview has no token"
 probe=$(curl -fsS "$BASE/probe.php") || fail "probe"
@@ -208,4 +218,15 @@ if dc exec -T git-preview grep -rq "$TOKEN" /data; then fail "token in the data 
 dc exec -T git-preview sh -c 'set -- /data/stands/*/style.css; [ "$#" -eq 2 ] && [ "$1" -ef "$2" ] && [ "$(stat -c %h,%a "$1")" = 3,444 ]' ||
   fail "stands of hard links"
 log "stands               -> style.css is one read-only file, linked by the store and both stands"
+# both services come back when their process ends (`restart: unless-stopped`)
+for service in git-preview web; do
+  id=$(dc ps -q "$service")
+  dc exec -T "$service" sh -c 'kill 1' || true
+  for _ in $(seq 1 60); do
+    [ "$(docker inspect "$id" --format '{{.RestartCount}} {{.State.Running}}')" = '1 true' ] && break
+    sleep 1
+  done
+  [ "$(docker inspect "$id" --format '{{.RestartCount}} {{.State.Running}}')" = '1 true' ] || fail "$service not restarted"
+done
+log "restart              -> git-preview and web came back"
 log "SMOKE OK $PLATFORM"

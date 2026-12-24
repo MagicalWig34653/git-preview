@@ -17,6 +17,7 @@ services:
       MAX_REFS: "20"
       CLEANUP_DAYS: "7"
       MAX_DISK_MB: "2048"
+    restart: unless-stopped
     secrets: [git_token]
     volumes:
       - data:/data
@@ -34,6 +35,7 @@ services:
     image: ghcr.io/magicalwig34653/git-preview:latest
     entrypoint: [php-fpm, --nodaemonize, --fpm-config, /etc/git-preview/php-fpm.conf]
     user: "10002:10002"
+    restart: unless-stopped
     # no `environment`, no `secrets`, and never the `data` volume: only the states, read-only
     volumes:
       - stands:/data/stands:ro

@@ -128,6 +128,7 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `OVERLAY_DIR` | leer | *später:* nur lesend eingehängter Ordner, dessen Dateien beim Anlegen in jeden Stand kopiert werden (Konfigurationsdateien, die nicht im Repo liegen). Fremder Code im Stand kann sie lesen: nur Test-Zugangsdaten hineinlegen |
 | `PHP_FPM` | leer | `host:port` des Containers `web`; leer nur statische Dateien |
 | `PHP_HIDE_COOKIES` | leer | weitere Cookie-Namensanfänge (mit Komma), die PHP nie bekommt |
+| `PHP_HIDE_HEADERS` | leer | weitere Anfänge von Kopfzeilen-Namen (mit Komma), die PHP nie bekommt |
 
 ## 7. Sicherheit
 
@@ -142,7 +143,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
-| Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES` ergänzt). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |
+| Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies oder Anmelde-Kopfzeilen üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES`, `PHP_HIDE_HEADERS` ergänzen). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |
 | Suchmaschinen, Cache | `X-Robots-Tag: noindex, nofollow`, `/robots.txt` mit `Disallow: /`, `Cache-Control: no-store`. |
 
 ## 8. Lieferumfang
