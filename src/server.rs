@@ -8,7 +8,7 @@ use axum::{
     Router,
     body::Body,
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::io::ReaderStream;
 
 struct App {
     cfg: Config,
@@ -108,6 +109,12 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
         Ok(found) => found,
         Err(msg) => return page(StatusCode::NOT_FOUND, msg, &app.cfg.ref_param),
     };
+    // as usual web servers do: otherwise relative links of an index page resolve one level too high
+    if !uri.path().ends_with('/')
+        && resolve_path(&app.repo.stand_dir(&sha), &app.cfg.docroot_subdir, uri.path()).is_some_and(|p| p.is_dir())
+    {
+        return add_slash(&uri, read_only);
+    }
     match (&app.cfg.php_fpm, Kind::of(&file)) {
         (Some(addr), Kind::Php) => {
             let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
@@ -125,6 +132,7 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
                 body,
                 preview_cookie: &app.cfg.cookie_name,
                 hide_cookies: &app.cfg.php_hide_cookies,
+                hide_headers: &app.cfg.php_hide_headers,
             };
             match php::run(addr, script, incoming).await {
                 Some(res) => res,
@@ -183,6 +191,19 @@ fn find_file(app: &App, sha: &str, raw_path: &str) -> Result<(PathBuf, PathBuf),
     Ok((real, docroot))
 }
 
+/// Redirects to the same path with `/`, never to another host (`//host`). Other methods than GET
+/// and HEAD keep their method and body.
+fn add_slash(uri: &Uri, read_only: bool) -> Response {
+    let query = uri.query().map_or(String::new(), |q| format!("?{q}"));
+    let location = format!("/{}/{query}", uri.path().trim_start_matches('/'));
+    let status = if read_only {
+        StatusCode::MOVED_PERMANENTLY
+    } else {
+        StatusCode::PERMANENT_REDIRECT
+    };
+    (status, [(header::LOCATION, location)]).into_response()
+}
+
 async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) -> Response {
     let input = match parse(value) {
         Ok(i) => i,
@@ -234,7 +255,8 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 async fn serve_file(app: &App, real: &Path, head: bool) -> Response {
-    let Ok(bytes) = tokio::fs::read(real).await else {
+    // streamed: files of any size, no memory per download
+    let Ok((file, len)) = open(real).await else {
         return page(StatusCode::NOT_FOUND, Msg::MissingPage, &app.cfg.ref_param);
     };
     let mime = mime_guess::from_path(real).first_or_octet_stream();
@@ -243,8 +265,11 @@ async fn serve_file(app: &App, real: &Path, head: bool) -> Response {
     } else {
         mime.to_string()
     };
-    let len = bytes.len();
-    let body = if head { Body::empty() } else { Body::from(bytes) };
+    let body = if head {
+        Body::empty()
+    } else {
+        Body::from_stream(ReaderStream::new(file))
+    };
     let mut res = Response::new(body);
     let h = res.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&ct) {
@@ -252,6 +277,12 @@ async fn serve_file(app: &App, real: &Path, head: bool) -> Response {
     }
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     res
+}
+
+async fn open(path: &Path) -> std::io::Result<(tokio::fs::File, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    Ok((file, len))
 }
 
 /// Maps the URL path to a file below `root/docroot`. Rejects `..`, `.git` and anything odd.

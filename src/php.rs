@@ -25,6 +25,8 @@ pub struct Incoming<'a> {
     pub preview_cookie: &'a str,
     /// name prefixes of further cookies that are not passed on (logins of a reverse proxy)
     pub hide_cookies: &'a [String],
+    /// lowercase name prefixes of request headers that are not passed on (same reason)
+    pub hide_headers: &'a [String],
 }
 
 /// `None` if PHP-FPM cannot be reached or answers with garbage (details only in the log).
@@ -80,7 +82,10 @@ fn params(script: &Script, req: &Incoming) -> Vec<(String, Vec<u8>)> {
     }
     for name in req.headers.keys() {
         // `Proxy` would become HTTP_PROXY (httpoxy); content headers are set above
-        if matches!(name.as_str(), "proxy" | "content-type" | "content-length") || name.as_str().contains('_') {
+        if matches!(name.as_str(), "proxy" | "content-type" | "content-length")
+            || name.as_str().contains('_')
+            || req.hide_headers.iter().any(|p| name.as_str().starts_with(p.as_str()))
+        {
             continue;
         }
         let values: Vec<&[u8]> = req

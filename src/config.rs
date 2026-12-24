@@ -21,6 +21,8 @@ pub struct Config {
     pub php_fpm: Option<String>,
     /// name prefixes of cookies PHP never sees: [`LOGIN_COOKIES`] plus `PHP_HIDE_COOKIES`
     pub php_hide_cookies: Vec<String>,
+    /// lowercase name prefixes of request headers PHP never sees: [`LOGIN_HEADERS`] plus `PHP_HIDE_HEADERS`
+    pub php_hide_headers: Vec<String>,
 }
 
 /// Session cookies of common login proxies.
@@ -31,6 +33,30 @@ const LOGIN_COOKIES: [&str; 5] = [
     "authentik_",
     "CF_Authorization",
 ];
+
+/// Headers in which common login proxies hand on the login of the visitor.
+const LOGIN_HEADERS: [&str; 9] = [
+    "cf-access-",
+    "proxy-authorization",
+    "x-amzn-oidc-",
+    "x-auth-request-",
+    "x-authentik-",
+    "x-forwarded-access-token",
+    "x-forwarded-id-token",
+    "x-goog-iap-jwt-assertion",
+    "x-pomerium-",
+];
+
+/// Built-in prefixes plus the comma separated ones of the operator.
+fn prefixes(built_in: &[&str], extra: String) -> Vec<String> {
+    built_in
+        .iter()
+        .copied()
+        .chain(extra.split(',').map(str::trim))
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
@@ -63,12 +89,8 @@ impl Config {
         Ok(Config {
             git_token_file,
             php_fpm: get("PHP_FPM").filter(|v| !v.is_empty()),
-            php_hide_cookies: LOGIN_COOKIES
-                .into_iter()
-                .chain(s("PHP_HIDE_COOKIES", "").split(',').map(str::trim))
-                .filter(|p| !p.is_empty())
-                .map(str::to_string)
-                .collect(),
+            php_hide_cookies: prefixes(&LOGIN_COOKIES, s("PHP_HIDE_COOKIES", "")),
+            php_hide_headers: prefixes(&LOGIN_HEADERS, s("PHP_HIDE_HEADERS", "").to_ascii_lowercase()),
             repo_url,
             data_dir: PathBuf::from(s("DATA_DIR", "/data")),
             listen: s("LISTEN", "0.0.0.0:8080"),

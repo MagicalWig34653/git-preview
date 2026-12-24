@@ -82,6 +82,12 @@ sent over https to the host of `REPO_URL`. The file is read each time Git asks, 
 - Cookies: PHP gets neither the cookie of `git-preview` nor the session cookie of common login proxies
   (names starting with `_oauth2_proxy`, `_forward_auth`, `authelia_session`, `authentik_`,
   `CF_Authorization`). Add yours with `PHP_HIDE_COOKIES`.
+- Request headers: PHP does not get the headers in which common login proxies hand on the login
+  (names starting with `cf-access-`, `proxy-authorization`, `x-amzn-oidc-`, `x-auth-request-`,
+  `x-authentik-`, `x-forwarded-access-token`, `x-forwarded-id-token`, `x-goog-iap-jwt-assertion`,
+  `x-pomerium-`). Add yours with `PHP_HIDE_HEADERS`. If your proxy sends its login as
+  `Authorization: Bearer`, hide it with `PHP_HIDE_HEADERS=authorization` (your application then gets
+  no `Authorization` header either).
 - Nothing is writable except `/tmp` (sessions, uploads). No database, no Composer, no build step,
   no URL rewriting (`.htaccess`, front controller).
 - `Authorization: Basic` (the login of your reverse proxy) is not passed on to PHP.
@@ -109,6 +115,7 @@ The cookie holds the full commit id, so a link shows a fixed state. After a new 
 | `GIT_TOKEN_FILE` | empty | file with a read-only token for a private repository; needs an https `REPO_URL` |
 | `PHP_FPM` | empty | `host:port` of the PHP-FPM container; empty = static files only |
 | `PHP_HIDE_COOKIES` | empty | further cookie name prefixes (comma separated) that PHP never sees, e.g. the session cookie of your login |
+| `PHP_HIDE_HEADERS` | empty | further request header name prefixes (comma separated) that PHP never sees |
 | `DATA_DIR` | `/data` | working directory (volume) |
 | `LISTEN` | `0.0.0.0:8080` | listen address |
 | `DEFAULT_REF` | `main` | branch served without cookie; its state is always kept |
