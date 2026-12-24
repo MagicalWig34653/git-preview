@@ -1010,6 +1010,13 @@ fn php_remote(outside: &str) -> Remote {
     write(work, "index.php", b"<?php echo 'php main ', 6 * 7;");
     write(work, "echo.php", ECHO_PHP);
     write(work, "cookies.php", b"<?php echo $_SERVER['HTTP_COOKIE'] ?? 'none';");
+    write(
+        work,
+        "headers.php",
+        br#"<?php
+foreach ($_SERVER as $k => $v) { if (str_starts_with($k, 'HTTP_')) { echo $k, '=', $v, "\n"; } }
+"#,
+    );
     // branch code calling back into git-preview
     write(
         work,
@@ -1192,6 +1199,118 @@ async fn cookies_of_the_login_and_of_git_preview_do_not_reach_php() {
         "PHPSESSID=keep; app=1"
     );
     assert_eq!(body(s.get("/cookies.php", Some("my_login=g")).await).await, "none");
+}
+
+#[tokio::test]
+async fn login_headers_of_the_proxy_do_not_reach_php() {
+    let (_t, file) = token_file(TOKEN);
+    let remote = php_remote(&file);
+    let fpm = PhpFpm::start();
+    let s = Server::start(
+        &remote,
+        &[("PHP_FPM", &fpm.addr), ("PHP_HIDE_HEADERS", "X-My-Login, x-other-")],
+    )
+    .await;
+    let mut req = s.client.get(format!("{}/headers.php", s.base));
+    for name in [
+        "Cf-Access-Jwt-Assertion",
+        "Cf-Access-Token",
+        "Cf-Access-Client-Secret",
+        "X-Auth-Request-Access-Token",
+        "X-Auth-Request-User",
+        "X-Forwarded-Access-Token",
+        "X-Forwarded-Id-Token",
+        "X-Authentik-Jwt",
+        "X-Amzn-Oidc-Data",
+        "X-Goog-Iap-Jwt-Assertion",
+        "X-Pomerium-Jwt-Assertion",
+        "Proxy-Authorization",
+        "X-My-Login",
+        "X-Other-Secret",
+    ] {
+        req = req.header(name, "login-secret");
+    }
+    let seen = body(req.header("x-app-token", "keep").send().await.unwrap()).await;
+    assert!(!seen.contains("login-secret"), "{seen}");
+    assert!(seen.contains("HTTP_X_APP_TOKEN=keep"), "{seen}");
+}
+
+#[tokio::test]
+async fn directory_without_trailing_slash_redirects_to_it() {
+    let remote = Remote::new();
+    let work = &remote.work;
+    git(work, &["checkout", "-q", "main"]);
+    write(work, "docs/index.html", b"<p>docs</p>");
+    write(work, "docs/deep er/index.html", b"<p>deeper</p>");
+    write(work, "empty/file.txt", b"x");
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", "docs"]);
+    git(work, &["push", "-q", "origin", "main"]);
+    let s = Server::start(&remote, &[]).await;
+    for (from, to) in [
+        ("/docs", "/docs/"),
+        ("/docs?a=1&b=%2F", "/docs/?a=1&b=%2F"),
+        ("/docs/deep%20er", "/docs/deep%20er/"),
+        // never to another host
+        ("//docs", "/docs/"),
+    ] {
+        let r = s.get(from, None).await;
+        assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY, "{from}");
+        assert_eq!(r.headers()[LOCATION], to, "{from}");
+        assert_eq!(r.headers()["cache-control"], "no-store", "{from}");
+    }
+    assert_eq!(body(s.get("/docs/", None).await).await, "<p>docs</p>");
+    // a folder without an index stays a missing page
+    assert_eq!(s.get("/empty", None).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn large_files_are_streamed_not_read_into_memory() {
+    const SIZE: usize = 32 * 1024 * 1024;
+    let remote = Remote::new();
+    let work = &remote.work;
+    git(work, &["checkout", "-q", "main"]);
+    write(work, "video.mp4", &vec![7u8; SIZE]);
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", "video"]);
+    git(work, &["push", "-q", "origin", "main"]);
+    let s = Server::start(&remote, &[]).await;
+
+    // eight downloads that are not read: whatever the server holds for them stays in its memory
+    let mut open = Vec::new();
+    for _ in 0..8 {
+        let r = s.get("/video.mp4", None).await;
+        assert_eq!(r.headers()["content-length"], SIZE.to_string().as_str());
+        open.push(r);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ps = Command::new("ps")
+        .args(["-o", "rss=", "-p", &s.child.id().to_string()])
+        .output()
+        .expect("ps");
+    let rss_mb = String::from_utf8_lossy(&ps.stdout)
+        .trim()
+        .parse::<usize>()
+        .expect("rss")
+        / 1024;
+    assert!(rss_mb < 100, "server holds {rss_mb} MB");
+    for r in open {
+        assert_eq!(r.bytes().await.unwrap().len(), SIZE);
+    }
+}
+
+#[test]
+fn compose_example_restarts_both_services() {
+    let compose = include_str!("../compose.example.yaml");
+    let services = compose.split("\nsecrets:").next().unwrap();
+    for name in ["git-preview", "web"] {
+        let block = services.split(&format!("\n  {name}:\n")).nth(1).expect(name);
+        let block: Vec<&str> = block
+            .lines()
+            .take_while(|l| l.is_empty() || l.starts_with("    "))
+            .collect();
+        assert!(block.contains(&"    restart: unless-stopped"), "{name}");
+    }
 }
 
 #[tokio::test]
