@@ -1,12 +1,19 @@
-//! Git access: one bare, blobless repository, fetch, resolve, one `git worktree` per stand.
+//! Git access: one bare, blobless repository, fetch, resolve, one directory of hard links per stand
+//! (see [`crate::stand`]).
 //! Git runs as a program with an argument list, never through a shell. Directory names are always
 //! full commit ids that came out of Git, never user input.
 use crate::config::Config;
 use crate::refs::{RefInput, is_full_sha};
 use crate::state::{StandInfo, State, eviction_order, expired};
+use crate::{stand, token};
+use std::collections::HashSet;
+use std::collections::btree_map::Entry;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex as SyncMutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -25,9 +32,19 @@ pub struct Repo {
     git_dir: PathBuf,
     stands_dir: PathBuf,
     state_file: PathBuf,
-    /// serialises all writing Git work (fetch, worktree add/remove)
-    git_lock: Mutex<Fetch>,
+    /// serialises all writing Git work (fetch, building and removing stands)
+    git_lock: Mutex<()>,
+    /// written only while `git_lock` is held, but readable without it
+    fetched: SyncMutex<Fetch>,
     state: SyncMutex<State>,
+    auth: Option<Auth>,
+}
+
+/// How Git gets the token: this program as `GIT_ASKPASS`, see [`crate::token`].
+struct Auth {
+    askpass: PathBuf,
+    token_file: PathBuf,
+    origin: String,
 }
 
 #[derive(Default)]
@@ -46,12 +63,24 @@ pub fn now() -> u64 {
 impl Repo {
     /// Creates the data layout and the bare, blobless repository (no network access).
     pub async fn open(cfg: Config) -> Result<Repo, String> {
+        let auth = match &cfg.git_token_file {
+            Some(file) => {
+                token::read(file)?;
+                Some(Auth {
+                    askpass: std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?,
+                    token_file: std::path::absolute(file).map_err(|e| format!("GIT_TOKEN_FILE: {e}"))?,
+                    origin: token::origin(&cfg.repo_url).ok_or("GIT_TOKEN_FILE needs an https REPO_URL")?,
+                })
+            }
+            None => None,
+        };
         let git_dir = cfg.data_dir.join("repo.git");
         let stands_dir = cfg.data_dir.join("stands");
         let state_file = cfg.data_dir.join("state.json");
         tokio::fs::create_dir_all(&stands_dir)
             .await
             .map_err(|e| format!("cannot create {}: {e}", stands_dir.display()))?;
+        stand::prepare(&stands_dir).map_err(|e| format!("cannot prepare {}: {e}", stands_dir.display()))?;
         let state = std::fs::read(&state_file)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -60,10 +89,21 @@ impl Repo {
             git_dir,
             stands_dir,
             state_file,
-            git_lock: Mutex::new(Fetch::default()),
+            git_lock: Mutex::new(()),
+            fetched: SyncMutex::new(Fetch::default()),
             state: SyncMutex::new(state),
+            auth,
             cfg,
         };
+        // stands left without an entry (state.json lost, or the process stopped before saving)
+        for e in std::fs::read_dir(&repo.stands_dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if let Some(sha) = name.to_str().filter(|n| is_full_sha(n))
+                && e.file_type().is_ok_and(|t| t.is_dir())
+            {
+                repo.adopt(sha);
+            }
+        }
         if !repo.git_dir.join("HEAD").exists() {
             repo.init_bare()
                 .await
@@ -74,7 +114,7 @@ impl Repo {
 
     async fn init_bare(&self) -> Result<(), Error> {
         let dir = self.git_dir.to_string_lossy().into_owned();
-        git(None, &["init", "--quiet", "--bare", &dir]).await?;
+        git(None, None, &["init", "--quiet", "--bare", &dir]).await?;
         let url = self.cfg.repo_url.as_str();
         for args in [
             &["config", "core.repositoryformatversion", "1"][..],
@@ -103,10 +143,10 @@ impl Repo {
 
     /// `?git=`: resolve against the remote refs and make sure the stand exists.
     pub async fn select(&self, input: &RefInput) -> Result<String, Error> {
-        let mut f = self.git_lock.lock().await;
-        self.fetch(&mut f).await;
+        let _git = self.git_lock.lock().await;
+        self.fetch().await;
         let sha = self.resolve(input).await?;
-        self.ensure_and_cleanup(&mut f, &sha).await?;
+        self.ensure_and_cleanup(&sha, self.default_sha().as_deref()).await?;
         Ok(sha)
     }
 
@@ -119,40 +159,59 @@ impl Repo {
                 return Ok(sha.to_string());
             }
             // stand was cleaned up: bring it back if the commit is still reachable
-            let mut f = self.git_lock.lock().await;
+            let _git = self.git_lock.lock().await;
             if self.resolve(&RefInput::Commit(sha.to_string())).await.is_ok() {
-                self.ensure_and_cleanup(&mut f, sha).await?;
+                self.ensure_and_cleanup(sha, self.default_sha().as_deref()).await?;
                 return Ok(sha.to_string());
             }
         }
         self.default_stand().await
     }
 
-    /// Fetches and creates the default stand; also used at startup.
+    /// Fetches and creates the default stand; also used at startup. Does not wait for other Git
+    /// work if the stand is there and no fetch is due.
     pub async fn default_stand(&self) -> Result<String, Error> {
-        let mut f = self.git_lock.lock().await;
-        if !self.fetch_due(&f)
-            && let Some(sha) = f.default_sha.clone().filter(|s| self.stand_dir(s).is_dir())
-        {
-            drop(f);
-            self.touch(&sha);
+        if let Some(sha) = self.current_default() {
             return Ok(sha);
         }
-        self.fetch(&mut f).await;
+        let _git = self.git_lock.lock().await;
+        // whoever held the lock may have built it meanwhile
+        if let Some(sha) = self.current_default() {
+            return Ok(sha);
+        }
+        self.fetch().await;
         let sha = self
             .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
             .await
             .map_err(|_| Error::Unavailable)?;
-        f.default_sha = Some(sha.clone());
-        self.ensure_and_cleanup(&mut f, &sha).await?;
+        // published only once the stand exists: until then visitors keep getting the old one
+        self.ensure_and_cleanup(&sha, Some(&sha)).await?;
+        self.fetched.lock().unwrap().default_sha = Some(sha.clone());
         Ok(sha)
+    }
+
+    /// The default stand, if it is there and no fetch is due.
+    fn current_default(&self) -> Option<String> {
+        let sha = {
+            let f = self.fetched.lock().unwrap();
+            if self.fetch_due(&f) {
+                return None;
+            }
+            f.default_sha.clone()
+        }
+        .filter(|s| self.stand_dir(s).is_dir())?;
+        self.touch(&sha);
+        Some(sha)
+    }
+
+    fn default_sha(&self) -> Option<String> {
+        self.fetched.lock().unwrap().default_sha.clone()
     }
 
     /// Periodic cleanup (days, count, disk) without creating anything.
     pub async fn cleanup(&self) {
-        let f = self.git_lock.lock().await;
-        let default = f.default_sha.clone();
-        self.cleanup_locked(default.as_deref(), None).await;
+        let _git = self.git_lock.lock().await;
+        self.cleanup_locked(self.default_sha().as_deref(), None).await;
     }
 
     fn fetch_due(&self, f: &Fetch) -> bool {
@@ -160,11 +219,15 @@ impl Repo {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(self.cfg.fetch_interval_secs))
     }
 
-    async fn fetch(&self, f: &mut Fetch) {
-        if !self.fetch_due(f) {
-            return;
+    /// Only call while holding `git_lock`.
+    async fn fetch(&self) {
+        {
+            let mut f = self.fetched.lock().unwrap();
+            if !self.fetch_due(&f) {
+                return;
+            }
+            f.last = Some(Instant::now());
         }
-        f.last = Some(Instant::now());
         if self
             .git(&[
                 "fetch",
@@ -215,12 +278,11 @@ impl Repo {
         Ok(sha)
     }
 
-    async fn ensure_and_cleanup(&self, f: &mut Fetch, sha: &str) -> Result<(), Error> {
+    async fn ensure_and_cleanup(&self, sha: &str, default: Option<&str>) -> Result<(), Error> {
         let created = self.ensure_stand(sha).await?;
         self.touch(sha);
         if created {
-            let default = f.default_sha.clone();
-            self.cleanup_locked(default.as_deref(), Some(sha)).await;
+            self.cleanup_locked(default, Some(sha)).await;
             if !self.stand_dir(sha).is_dir() {
                 return Err(Error::Full);
             }
@@ -228,26 +290,23 @@ impl Repo {
         Ok(())
     }
 
-    /// One stand = one `git worktree` at `stands/<sha>`. Returns true if it was created now.
+    /// Makes sure `stands/<sha>` exists. Returns true if it was created now.
     async fn ensure_stand(&self, sha: &str) -> Result<bool, Error> {
-        let dir = self.stand_dir(sha);
-        if dir.join(".git").is_file() {
+        if self.stand_dir(sha).is_dir() {
+            self.adopt(sha);
             return Ok(false);
         }
-        if dir.exists() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-        }
-        let _ = self.git(&["worktree", "prune"]).await;
-        let path = dir.to_string_lossy().into_owned();
-        if self
-            .git(&["worktree", "add", "--quiet", "--detach", &path, sha])
+        let listing = self
+            .output(&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", sha], None)
+            .await?;
+        let entries = stand::parse_tree(&listing)?;
+        self.prefetch(&stand::missing(&self.stands_dir, &entries)).await;
+        let cat_file = command(Some(&self.git_dir), self.auth.as_ref());
+        stand::fill_store(&self.stands_dir, &entries, cat_file).await?;
+        let (dir, id) = (self.stands_dir.clone(), sha.to_string());
+        tokio::task::spawn_blocking(move || stand::link(&dir, &id, &entries))
             .await
-            .is_err()
-        {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            let _ = self.git(&["worktree", "prune"]).await;
-            return Err(Error::Unavailable);
-        }
+            .map_err(|_| Error::Unavailable)??;
         let t = now();
         self.state.lock().unwrap().stands.insert(
             sha.to_string(),
@@ -260,13 +319,47 @@ impl Repo {
         Ok(true)
     }
 
-    async fn remove_stand(&self, sha: &str) {
-        let dir = self.stand_dir(sha);
-        let path = dir.to_string_lossy().into_owned();
-        if self.git(&["worktree", "remove", "--force", &path]).await.is_err() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            let _ = self.git(&["worktree", "prune"]).await;
+    /// Fetches the missing blobs in one request, the way Git does it for a checkout; without this
+    /// the blobless clone would ask the remote once per file. A failure only shows later, if a
+    /// blob really is not there.
+    async fn prefetch(&self, blobs: &[String]) {
+        if blobs.is_empty() {
+            return;
         }
+        let args = [
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "origin",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+        ];
+        let _ = self.output(&args, Some(blobs.join("\n") + "\n")).await;
+    }
+
+    /// Gives a stand directory without a `state.json` entry one, dated now, so that cleanup and
+    /// the disk limit can remove it.
+    fn adopt(&self, sha: &str) {
+        let t = now();
+        let info = StandInfo {
+            created: t,
+            last_access: t,
+        };
+        match self.state.lock().unwrap().stands.entry(sha.to_string()) {
+            Entry::Vacant(e) => e.insert(info),
+            Entry::Occupied(_) => return,
+        };
+        self.save();
+        tracing::info!(stand = sha, "stand without entry adopted");
+    }
+
+    async fn remove_stand(&self, sha: &str) {
+        let (dir, id) = (self.stands_dir.clone(), sha.to_string());
+        let _ = tokio::task::spawn_blocking(move || stand::remove(&dir, &id)).await;
         self.state.lock().unwrap().stands.remove(sha);
         self.save();
         tracing::info!(stand = sha, "stand removed");
@@ -339,29 +432,66 @@ impl Repo {
     }
 
     async fn git(&self, args: &[&str]) -> Result<String, Error> {
-        git(Some(&self.git_dir), args).await
+        git(Some(&self.git_dir), self.auth.as_ref(), args).await
+    }
+
+    /// Like [`Repo::git`], but with the raw output and an optional input.
+    async fn output(&self, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Error> {
+        run(command(Some(&self.git_dir), self.auth.as_ref()), args, input).await
     }
 }
 
-async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
+/// A Git call with the token set up, without arguments of its own.
+fn command(dir: Option<&Path>, auth: Option<&Auth>) -> Command {
     let mut cmd = Command::new("git");
+    cmd.env("GIT_ASKPASS", "/bin/false")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(a) = auth {
+        // no credential helper may store the token, no redirect may carry it elsewhere, and no
+        // trace setting of the environment may print the request headers
+        cmd.args(["-c", "credential.helper=", "-c", "http.followRedirects=false"])
+            .env("GIT_ASKPASS", &a.askpass)
+            .env("GIT_TOKEN_FILE", &a.token_file)
+            .env(token::ORIGIN_VAR, &a.origin)
+            .env_remove("GIT_TRACE_CURL")
+            .env_remove("GIT_CURL_VERBOSE")
+            .env_remove("GIT_TRACE_REDACT");
+    }
     if let Some(d) = dir {
         cmd.arg("--git-dir").arg(d);
     }
-    let out = cmd
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| {
-            tracing::error!("cannot run git: {e}");
-            Error::Unavailable
-        })?;
+    cmd
+}
+
+async fn git(dir: Option<&Path>, auth: Option<&Auth>, args: &[&str]) -> Result<String, Error> {
+    let out = run(command(dir, auth), args, None).await?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+async fn run(mut cmd: Command, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Error> {
+    let cannot = |e: std::io::Error| {
+        tracing::error!("cannot run git: {e}");
+        Error::Unavailable
+    };
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(cannot)?;
+    // written while the output is read, so neither pipe can block the other
+    let writer = child
+        .stdin
+        .take()
+        .zip(input)
+        .map(|(mut stdin, input)| tokio::spawn(async move { stdin.write_all(input.as_bytes()).await }));
+    let out = child.wait_with_output().await.map_err(cannot)?;
+    if let Some(w) = writer {
+        let _ = w.await;
+    }
     if !out.status.success() {
-        // stderr goes only to the operator log, never to a page; REPO_URL holds no credentials
+        // stderr goes only to the operator log, never to a page; REPO_URL holds no credentials (checked at startup)
         let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(400).collect();
         let cmd = args.first().copied().unwrap_or("");
         if err.is_empty() {
@@ -371,14 +501,16 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, Error> {
         }
         return Err(Error::Unavailable);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
 }
 
-/// Apparent size of all files below `dir` in bytes (symlinks not followed).
+/// Apparent size of all files below `dir` in bytes (symlinks not followed); a file with several
+/// hard links counts once.
 pub async fn disk_usage(dir: &Path) -> u64 {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut total = 0u64;
+        let mut seen = HashSet::new();
         let mut todo = vec![dir];
         while let Some(d) = todo.pop() {
             let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -386,7 +518,7 @@ pub async fn disk_usage(dir: &Path) -> u64 {
                 let Ok(m) = e.path().symlink_metadata() else { continue };
                 if m.is_dir() {
                     todo.push(e.path());
-                } else {
+                } else if m.nlink() == 1 || seen.insert((m.dev(), m.ino())) {
                     total += m.len();
                 }
             }
