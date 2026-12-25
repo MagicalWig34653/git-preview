@@ -14,12 +14,14 @@ Status: static and PHP sites, public and private repositories. Webhook and statu
 
 ## Run it
 
-The image `ghcr.io/magicalwig34653/git-preview` is **private for now**. Until it is public, build it
-yourself from the `Dockerfile`:
+The image `ghcr.io/magicalwig34653/git-preview` is public (multi-arch, `linux/amd64` and `linux/arm64`),
+no login is needed to pull it:
 
 ```sh
-docker build -t ghcr.io/magicalwig34653/git-preview:latest .
+docker pull ghcr.io/magicalwig34653/git-preview:latest
 ```
+
+To build it yourself instead, use `docker build -t ghcr.io/magicalwig34653/git-preview:latest .`.
 
 Then, with Docker Engine 28 or later:
 

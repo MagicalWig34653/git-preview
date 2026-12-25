@@ -186,5 +186,5 @@ Zu Punkt 5 verworfen:
 - *Andere Möglichkeit:* dauerhaft ein Container. Einfacher im Betrieb, aber Code aus einem PR könnte
   dann an das Token kommen.
 
-Außerdem offen: Das Image `ghcr.io/magicalwig34653/git-preview` ist derzeit **privat**. Bis es
-öffentlich ist, baut man es selbst aus dem `Dockerfile` (README, Abschnitt „Run it“).
+Entschieden (Projektinhaber, 7.12.): Das Image `ghcr.io/magicalwig34653/git-preview` ist öffentlich wie das
+Repo, zum Ziehen braucht es kein Login (README, Abschnitt „Run it“).
