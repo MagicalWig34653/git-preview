@@ -3,11 +3,11 @@
 //! Git runs as a program with an argument list, never through a shell. Directory names are always
 //! full commit ids that came out of Git, never user input.
 use crate::config::Config;
-use crate::refs::{RefInput, is_full_sha};
+use crate::refs::{RefInput, Selection, is_full_sha};
 use crate::state::{StandInfo, State, eviction_order, expired};
 use crate::{stand, token};
-use std::collections::HashSet;
 use std::collections::btree_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 pub enum Error {
     /// ref does not exist in the remote, or commit not reachable from a branch or PR
     NotFound,
+    /// the branch of a cookie (or `DEFAULT_REF`) does not exist in the remote
+    BranchGone,
     /// `MAX_DISK_MB` reached
     Full,
     /// Git or disk failed (details only in the log)
@@ -50,7 +52,17 @@ struct Auth {
 #[derive(Default)]
 struct Fetch {
     last: Option<Instant>,
-    default_sha: Option<String>,
+    /// followed branches (`DEFAULT_REF` and those of cookies) with the stand served for them
+    heads: HashMap<String, Head>,
+}
+
+/// The newest built stand of a followed branch.
+struct Head {
+    sha: String,
+    /// the last fetch moved the branch
+    stale: bool,
+    /// a request is building the new stand; until it is there the others get `sha`
+    building: bool,
 }
 
 pub fn now() -> u64 {
@@ -141,71 +153,155 @@ impl Repo {
         self.stands_dir.join(sha)
     }
 
-    /// `?git=`: resolve against the remote refs and make sure the stand exists.
-    pub async fn select(&self, input: &RefInput) -> Result<String, Error> {
+    /// `?git=`: resolve against the remote refs and make sure the stand exists. A branch stays a
+    /// branch, so that the cookie follows it; everything else is fixed to the commit.
+    pub async fn select(&self, input: &RefInput) -> Result<Selection, Error> {
         let _git = self.git_lock.lock().await;
         self.fetch().await;
+        if let RefInput::Branch(name) = input {
+            self.follow(name).await.map_err(|e| match e {
+                Error::BranchGone => Error::NotFound,
+                e => e,
+            })?;
+            return Ok(Selection::Branch(name.clone()));
+        }
         let sha = self.resolve(input).await?;
         self.ensure_and_cleanup(&sha, self.default_sha().as_deref()).await?;
-        Ok(sha)
+        Ok(Selection::Commit(sha))
     }
 
-    /// Stand to serve for a request: the one from the cookie if it is a known commit, otherwise
-    /// `DEFAULT_REF`. Returns the commit id.
-    pub async fn stand_for(&self, cookie: Option<&str>) -> Result<String, Error> {
-        if let Some(sha) = cookie.filter(|s| is_full_sha(s)) {
-            if self.stand_dir(sha).is_dir() {
-                self.touch(sha);
-                return Ok(sha.to_string());
+    /// Stand to serve for a request: the one the cookie selects, without a usable cookie
+    /// `DEFAULT_REF`. Returns the commit id. A branch that is gone is [`Error::BranchGone`].
+    pub async fn stand_for(&self, cookie: Option<&Selection>) -> Result<String, Error> {
+        match cookie {
+            Some(Selection::Branch(name)) => return self.branch_stand(name).await,
+            Some(Selection::Commit(sha)) => {
+                if self.stand_dir(sha).is_dir() {
+                    self.touch(sha);
+                    return Ok(sha.clone());
+                }
+                // stand was cleaned up: bring it back if the commit is still reachable
+                let _git = self.git_lock.lock().await;
+                if self.resolve(&RefInput::Commit(sha.clone())).await.is_ok() {
+                    self.ensure_and_cleanup(sha, self.default_sha().as_deref()).await?;
+                    return Ok(sha.clone());
+                }
             }
-            // stand was cleaned up: bring it back if the commit is still reachable
-            let _git = self.git_lock.lock().await;
-            if self.resolve(&RefInput::Commit(sha.to_string())).await.is_ok() {
-                self.ensure_and_cleanup(sha, self.default_sha().as_deref()).await?;
-                return Ok(sha.to_string());
-            }
+            None => {}
         }
         self.default_stand().await
     }
 
-    /// Fetches and creates the default stand; also used at startup. Does not wait for other Git
-    /// work if the stand is there and no fetch is due.
+    /// Fetches and creates the default stand; also used at startup.
     pub async fn default_stand(&self) -> Result<String, Error> {
-        if let Some(sha) = self.current_default() {
+        self.branch_stand(&self.cfg.default_ref).await.map_err(|e| match e {
+            Error::BranchGone => Error::Unavailable,
+            e => e,
+        })
+    }
+
+    /// The newest stand of a branch. Does not wait for other Git work if the stand is there and
+    /// no fetch is due.
+    async fn branch_stand(&self, name: &str) -> Result<String, Error> {
+        if let Some(sha) = self.current(name) {
             return Ok(sha);
         }
         let _git = self.git_lock.lock().await;
         // whoever held the lock may have built it meanwhile
-        if let Some(sha) = self.current_default() {
+        if let Some(sha) = self.current(name) {
             return Ok(sha);
         }
         self.fetch().await;
-        let sha = self
-            .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        // published only once the stand exists: until then visitors keep getting the old one
-        self.ensure_and_cleanup(&sha, Some(&sha)).await?;
-        self.fetched.lock().unwrap().default_sha = Some(sha.clone());
-        Ok(sha)
+        match self.follow(name).await {
+            // without the default branch nothing was ever fetched: that says nothing about `name`
+            Err(Error::BranchGone)
+                if self
+                    .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
+                    .await
+                    .is_err() =>
+            {
+                Err(Error::Unavailable)
+            }
+            result => result,
+        }
     }
 
-    /// The default stand, if it is there and no fetch is due.
-    fn current_default(&self) -> Option<String> {
+    /// The published stand of a branch, if it is there and no fetch is due.
+    fn current(&self, name: &str) -> Option<String> {
         let sha = {
             let f = self.fetched.lock().unwrap();
             if self.fetch_due(&f) {
                 return None;
             }
-            f.default_sha.clone()
+            let head = f.heads.get(name)?;
+            if head.stale && !head.building {
+                return None;
+            }
+            head.sha.clone()
+        };
+        if !self.stand_dir(&sha).is_dir() {
+            return None;
         }
-        .filter(|s| self.stand_dir(s).is_dir())?;
         self.touch(&sha);
         Some(sha)
     }
 
+    /// Resolves the branch, builds its stand and publishes it. Only call while holding `git_lock`.
+    async fn follow(&self, name: &str) -> Result<String, Error> {
+        let sha = self
+            .resolve(&RefInput::Branch(name.to_string()))
+            .await
+            .map_err(|_| Error::BranchGone)?;
+        if let Some(head) = self.fetched.lock().unwrap().heads.get_mut(name) {
+            head.building = true;
+        }
+        let default = if name == self.cfg.default_ref {
+            Some(sha.clone())
+        } else {
+            self.default_sha()
+        };
+        // published only once the stand exists: until then visitors keep getting the old one
+        let built = self.ensure_and_cleanup(&sha, default.as_deref()).await;
+        let mut f = self.fetched.lock().unwrap();
+        if let Err(e) = built {
+            if let Some(head) = f.heads.get_mut(name) {
+                head.building = false;
+            }
+            return Err(e);
+        }
+        let head = Head {
+            sha: sha.clone(),
+            stale: false,
+            building: false,
+        };
+        f.heads.insert(name.to_string(), head);
+        Ok(sha)
+    }
+
     fn default_sha(&self) -> Option<String> {
-        self.fetched.lock().unwrap().default_sha.clone()
+        let f = self.fetched.lock().unwrap();
+        f.heads.get(&self.cfg.default_ref).map(|h| h.sha.clone())
+    }
+
+    /// After a fetch: forgets deleted branches and marks moved ones, so that their next request
+    /// builds the new stand, whoever caused the fetch.
+    async fn check_heads(&self) {
+        let refs = self
+            .git(&["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"])
+            .await
+            .unwrap_or_default();
+        let now_at: HashMap<&str, &str> = refs
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(sha, name)| Some((name.strip_prefix("refs/heads/")?, sha)))
+            .collect();
+        self.fetched.lock().unwrap().heads.retain(|name, head| {
+            // nobody else builds while this holds `git_lock`; a cancelled request may have left it
+            head.building = false;
+            let sha = now_at.get(name.as_str());
+            head.stale = sha.is_some_and(|s| *s != head.sha);
+            sha.is_some()
+        });
     }
 
     /// Periodic cleanup (days, count, disk) without creating anything.
@@ -242,6 +338,7 @@ impl Repo {
         {
             tracing::warn!("fetch failed, using the refs already known");
         }
+        self.check_heads().await;
     }
 
     async fn resolve(&self, input: &RefInput) -> Result<String, Error> {

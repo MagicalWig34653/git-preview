@@ -1,5 +1,5 @@
 use git_preview::config::Config;
-use git_preview::refs::{RefInput, parse};
+use git_preview::refs::{RefInput, Selection, parse};
 use git_preview::state::{StandInfo, State, eviction_order, expired};
 
 #[test]
@@ -56,6 +56,31 @@ fn refs_rejects_dangerous_input() {
     }
     // 41 hex chars is not a commit, and as a branch name it is still allowed only if valid: it is.
     assert_eq!(parse(&"a".repeat(41)), Ok(RefInput::Branch("a".repeat(41))));
+}
+
+#[test]
+fn cookie_keeps_commit_or_branch() {
+    let sha = "a".repeat(40);
+    assert_eq!(Selection::from_cookie(&sha), Some(Selection::Commit(sha.clone())));
+    for name in ["main", "feat/menu", "a;b,c\"d%e=ü"] {
+        let value = Selection::Branch(name.into()).cookie_value();
+        assert!(
+            value.bytes().all(|b| b.is_ascii_graphic() && !b";,\"\\".contains(&b)),
+            "{value}"
+        );
+        assert_eq!(Selection::from_cookie(&value), Some(Selection::Branch(name.into())));
+    }
+    for bad in [
+        "",
+        "abc1234",
+        "branch:",
+        "branch:..",
+        "branch:x%20y",
+        "branch:%FF",
+        "../../etc",
+    ] {
+        assert_eq!(Selection::from_cookie(bad), None, "{bad}");
+    }
 }
 
 fn st(entries: &[(&str, u64)]) -> State {

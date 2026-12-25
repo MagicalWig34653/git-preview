@@ -100,12 +100,17 @@ sent over https to the host of `REPO_URL`. The file is read each time Git asks, 
 |---|---|
 | `?git=pr-12` | pull request 12 (`refs/pull/12/head`) |
 | `?git=9f8e7d6` | commit, 7 to 40 hex chars, must be reachable from a branch or PR |
-| `?git=feat%2Fmenu` | branch `feat/menu` |
+| `?git=feat%2Fmenu` | branch `feat/menu`, follows new pushes |
 | `?git=branch:abc1234` | branch whose name looks like a commit |
 | `?git=-` | clear the cookie, back to `DEFAULT_REF` (every error page links it) |
 | no parameter, no cookie | `DEFAULT_REF` |
 
-The cookie holds the full commit id, so a link shows a fixed state. After a new push, open `?git=…` again.
+A **branch link follows the branch**: the cookie holds the branch name, and after a push (also a force
+push) the next page load shows the new state, at the latest `FETCH_INTERVAL_SECS` after the push.
+If the branch is deleted or renamed, a page says so; `?git=-` leads back.
+A **commit link** (`?git=9f8e7d6`) and a pull request link (`?git=pr-12`) show a fixed state (the
+cookie holds the commit id); after a new push to a pull request, open `?git=pr-12` again. The cookie
+lasts 24 hours.
 
 ## Configuration (environment only)
 
@@ -147,7 +152,8 @@ scripts/smoke.sh linux/arm64    # compose.example.yaml with a private PHP reposi
 
 ## Kurz auf Deutsch
 
-Vorschau-Server für jeden Git-Stand: `?git=<ref>` setzt ein Cookie, danach liefert `/` diesen Stand.
+Vorschau-Server für jeden Git-Stand: `?git=<ref>` setzt ein Cookie, danach liefert `/` diesen Stand;
+ein Zweig-Link folgt neuen Pushes, ein Commit- oder PR-Link bleibt fest.
 Private Repos über ein nur lesendes Token (`GIT_TOKEN_FILE`), PHP in einem zweiten Container ohne Token.
 Nur für eigene Repos und nur hinter einer Anmeldung betreiben. Konzept: `docs/konzept.md`,
 Entscheidungen: `docs/entscheidungen.md`.

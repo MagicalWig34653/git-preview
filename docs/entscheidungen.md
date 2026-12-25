@@ -4,7 +4,7 @@
 |---|---|---|
 | 2026-12-05 | Eigenes, öffentliches Projekt `git-preview` (Repo MagicalWig34653/git-preview); Konfiguration nur über ENV, keine Bezüge auf Firmen, Domains oder Repos | Vorgabe des Projektinhabers 05.12., Review angenommen |
 | 2026-12-05 | Rust statt Go: axum + tokio, Aufbau wie die übrigen Rust-Dienste | Vorgabe des Projektinhabers 05.12.: „in Rust statt Go“ |
-| 2026-12-05 | Kein Banner; Auswahl per `?git=` mit Cookie (Wert = 40-stellige Commit-ID) | Vorschau soll wie die echte Seite aussehen; Link zeigt festen Stand |
+| 2026-12-05 | Kein Banner; Auswahl per `?git=` mit Cookie. Der Cookie-Wert steht in der Zeile vom 25.12. | Vorschau soll wie die echte Seite aussehen |
 | 2026-12-05 | Git als Programm (Argumentliste, keine Shell) statt gix/git2 | Blobless-Nachladen vollständig nur im Git-Programm |
 | 2026-12-05 | Je Stand ein `git worktree` unter `stands/<sha>`, Anlage gekapselt in `repo::Repo::ensure_stand` | Stand des Bauauftrags. **Abgelöst** durch Frage A (06.12.), umgesetzt am 07.12. |
 | 2026-12-05 | Statische Dateien liefert der Dienst selbst aus | Kleinster lauffähiger Schritt; gilt auch mit PHP weiter (Zeile 07.12.) |
@@ -30,3 +30,6 @@
 | 2026-12-24 | PHP bekommt die Kopfzeilen nicht, in denen übliche Anmelde-Proxys die Anmeldung weiterreichen (eingebaute Namensanfänge plus `PHP_HIDE_HEADERS`). `Authorization: Bearer` geht weiter durch; wessen Proxy die Anmeldung so schickt, setzt `PHP_HIDE_HEADERS=authorization` | Wie bei den Cookies: Code eines Zweigs soll die Anmeldung der ansehenden Person nicht bekommen; App-Bearer bleiben nötig |
 | 2026-12-24 | Ordner ohne `/` am Ende: 301 auf `pfad/` (andere Methoden als GET/HEAD: 308) | Wie übliche Webserver; 308 erhält Methode und Inhalt eines Formulars |
 | 2026-12-24 | Statische Dateien werden als Strom ausgeliefert; Beispiel-Compose mit `restart: unless-stopped`. `Range` bleibt vorerst offen | Speicher unabhängig von der Dateigröße; `Range` ist eine eigene Funktion |
+| 2026-12-25 | Zweig-Links folgen dem Zweig (`?git=name` und `?git=branch:name`, Cookie `branch:<name>`, prozentkodiert), Commit-Links bleiben fest (Cookie = 40-stellige Commit-ID). Ersetzt „Link zeigt festen Stand“ vom 05.12. | Entscheidung des Projektinhabers 25.12. (Frage 32F29452): wer prüft, sah nach einem Push unbemerkt den alten Stand |
+| 2026-12-25 | Gefolgt wird mit dem nächsten fälligen Abruf (`FETCH_INTERVAL_SECS`), sichtbar beim nächsten Laden der Seite; kein Skript in der Seite. Ist der Zweig gelöscht oder umbenannt, kommt eine eigene 404-Seite statt still `DEFAULT_REF` | Ein stiller Wechsel zeigte dem Prüfer etwas anderes als gemeint |
+| 2026-12-25 | `?git=pr-<n>` bleibt wie bisher fest auf dem Commit | Der Auftrag nennt nur Zweig und Commit; ob PR-Links folgen sollen, ist offen |
