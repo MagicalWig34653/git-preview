@@ -1367,3 +1367,16 @@ async fn token_file_needs_only_0600_and_an_unreadable_one_says_what_to_do() {
         assert!(!ok && out.contains("chown") && !out.contains(TOKEN), "{out}");
     }
 }
+
+#[test]
+fn image_script_speaks_english_and_has_no_old_aliases() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/image-local.sh");
+    for args in [&[][..], &["bauen"], &["aufraeumen"]] {
+        let out = Command::new("bash").arg(script).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "Usage: scripts/image-local.sh build|clean\n"
+        );
+    }
+}

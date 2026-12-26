@@ -143,7 +143,7 @@ is rejected with 503). `DATA_DIR` must be on a file system with hard links.
 
 ```sh
 cargo test                      # unit tests and end-to-end tests (needs git and php-fpm)
-scripts/image-lokal.sh bauen    # multi-arch image (linux/amd64 + linux/arm64), local only
+scripts/image-local.sh build    # multi-arch image (linux/amd64 + linux/arm64), local only
 scripts/smoke.sh linux/arm64    # compose.example.yaml with a private PHP repository, per platform
 ```
 
