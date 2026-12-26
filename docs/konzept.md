@@ -153,7 +153,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 - `.github/workflows/ci.yml`: fmt, clippy, test; danach je Architektur ein Image-Bau auf einem
   passenden Runner (amd64, arm64) mit Smoke-Test (`scripts/smoke.sh`), ohne Push. Der Push nach GHCR
   (`:<kurzer sha>`, `:latest`, ein Multi-Arch-Manifest) läuft vorerst lokal nach grünen Smokes
-  (`scripts/image-lokal.sh`).
+  (`scripts/image-local.sh`).
 - `compose.example.yaml` (zwei Container) mit `example.com` als Platzhalter.
 
 ## 9. Reihenfolge danach

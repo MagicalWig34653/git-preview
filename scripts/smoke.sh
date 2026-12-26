@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PLATFORM=${1:?platform, e.g. linux/arm64}
-IMAGE=${2:-git-preview:abnahme}
+IMAGE=${2:-git-preview:acceptance}
 PROJECT="git-preview-smoke-${PLATFORM#linux/}-$$"
 # below the repo (shared with the Docker VM on macOS, e.g. Colima), target/ is ignored by git
 mkdir -p target

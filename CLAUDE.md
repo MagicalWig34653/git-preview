@@ -17,5 +17,5 @@
 
 - `cargo test` – Einheiten- und E2E-Tests (braucht `git` und `php-fpm`, sonst `PHP_FPM_BIN` setzen)
 - `cargo fmt --check && cargo clippy --all-targets -- -D warnings`
-- `~/Development/orchestrator/tools/sparsam scripts/image-lokal.sh bauen` – Multi-Arch-Image lokal, ohne Push
+- `~/Development/orchestrator/tools/sparsam scripts/image-local.sh build` – Multi-Arch-Image lokal, ohne Push
 - `scripts/smoke.sh linux/amd64|linux/arm64 [image]` – Smoke-Test des Images je Architektur
