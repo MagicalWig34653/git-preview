@@ -337,7 +337,10 @@ fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     let html = format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Preview</title>\
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>Preview</title>\
+         <style>body{{margin:24px;font:17px/1.5 system-ui,sans-serif}}a{{padding:12px 0}}</style>\
          <p>{text}</p><p>Back to the default state: <a href=\"/?{param}=-\">/?{param}=-</a></p></html>"
     );
     (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()

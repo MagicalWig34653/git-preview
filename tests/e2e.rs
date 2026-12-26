@@ -376,6 +376,16 @@ async fn invalid_unknown_refs_and_paths_get_neutral_pages() {
             r.status()
         );
     }
+    // the pages are readable on a phone and follow the system's light or dark setting
+    for path in ["/?git=-rf", "/?git=nope", "/missing.html"] {
+        let b = body(s.get(path, None).await).await;
+        for tag in [
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+            "<meta name=\"color-scheme\" content=\"light dark\">",
+        ] {
+            assert!(b.contains(tag), "{path}: {tag} missing in {b}");
+        }
+    }
     // the pages say what is wrong and how to get back
     let unknown = body(s.get("/?git=nope", None).await).await;
     assert!(

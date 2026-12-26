@@ -31,3 +31,4 @@
 | 2026-12-24 | Ordner ohne `/` am Ende: 301 auf `pfad/` (andere Methoden als GET/HEAD: 308) | Wie übliche Webserver; 308 erhält Methode und Inhalt eines Formulars |
 | 2026-12-24 | Statische Dateien werden als Strom ausgeliefert; Beispiel-Compose mit `restart: unless-stopped`. `Range` bleibt vorerst offen | Speicher unabhängig von der Dateigröße; `Range` ist eine eigene Funktion |
 | 2026-12-07 | Das Image ist öffentlich wie das Repo, Ziehen ohne Login. PR 1 (README und Konzept) wird erst gemergt, wenn das GHCR-Paket wirklich öffentlich ist | Entscheidung des Projektinhabers; vorher wäre die Aussage in der README falsch (25.12.: Paket noch privat) |
+| 2026-12-26 | Fehlerseiten: `viewport`, `color-scheme: light dark` und wenige Zeilen CSS direkt im Dokument (Systemschrift, Rand, Link 44 px hoch); Texte unverändert, Überschrift und Schaltfläche erst nach Ja des Projektinhabers | Am Handy war die Seite verkleinert und im dunklen System weiß (A59AD877) |
