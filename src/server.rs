@@ -105,14 +105,12 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
         Ok(s) => s,
         Err(e) => return error_page(e, &app.cfg.ref_param),
     };
-    let (file, docroot) = match find_file(&app, &sha, uri.path()) {
+    let (file, docroot, is_dir) = match find_file(&app, &sha, uri.path()) {
         Ok(found) => found,
         Err(msg) => return page(StatusCode::NOT_FOUND, msg, &app.cfg.ref_param),
     };
     // as usual web servers do: otherwise relative links of an index page resolve one level too high
-    if !uri.path().ends_with('/')
-        && resolve_path(&app.repo.stand_dir(&sha), &app.cfg.docroot_subdir, uri.path()).is_some_and(|p| p.is_dir())
-    {
+    if is_dir && !uri.path().ends_with('/') {
         return add_slash(&uri, read_only);
     }
     match (&app.cfg.php_fpm, Kind::of(&file)) {
@@ -168,12 +166,14 @@ impl Kind {
     }
 }
 
-/// The file of the stand that the URL path names, plus the document root, both canonical. The file
-/// must stay inside the stand (no symlink out of it).
-fn find_file(app: &App, sha: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), Msg> {
+/// The file of the stand that the URL path names, plus the document root, both canonical, and
+/// whether the path named a folder (the file is then its index). The file must stay inside the
+/// stand (no symlink out of it).
+fn find_file(app: &App, sha: &str, raw_path: &str) -> Result<(PathBuf, PathBuf, bool), Msg> {
     let root = app.repo.stand_dir(sha);
     let mut file = resolve_path(&root, &app.cfg.docroot_subdir, raw_path).ok_or(Msg::MissingPage)?;
-    if file.is_dir() {
+    let is_dir = file.is_dir();
+    if is_dir {
         let index_php = file.join("index.php");
         let index_html = file.join("index.html");
         file = if index_php.is_file() && (app.cfg.php_fpm.is_some() || !index_html.is_file()) {
@@ -188,7 +188,7 @@ fn find_file(app: &App, sha: &str, raw_path: &str) -> Result<(PathBuf, PathBuf),
     if !real.starts_with(&real_root) || !docroot.starts_with(&real_root) || !real.is_file() {
         return Err(Msg::MissingPage);
     }
-    Ok((real, docroot))
+    Ok((real, docroot, is_dir))
 }
 
 /// Redirects to the same path with `/`, never to another host (`//host`). Other methods than GET
