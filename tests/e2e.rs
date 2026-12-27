@@ -1253,6 +1253,7 @@ async fn directory_without_trailing_slash_redirects_to_it() {
     write(work, "docs/index.html", b"<p>docs</p>");
     write(work, "docs/deep er/index.html", b"<p>deeper</p>");
     write(work, "empty/file.txt", b"x");
+    std::os::unix::fs::symlink("docs", work.join("docs-link")).unwrap();
     git(work, &["add", "."]);
     git(work, &["commit", "-q", "-m", "docs"]);
     git(work, &["push", "-q", "origin", "main"]);
@@ -1261,6 +1262,7 @@ async fn directory_without_trailing_slash_redirects_to_it() {
         ("/docs", "/docs/"),
         ("/docs?a=1&b=%2F", "/docs/?a=1&b=%2F"),
         ("/docs/deep%20er", "/docs/deep%20er/"),
+        ("/docs-link", "/docs-link/"),
         // never to another host
         ("//docs", "/docs/"),
     ] {
@@ -1270,6 +1272,12 @@ async fn directory_without_trailing_slash_redirects_to_it() {
         assert_eq!(r.headers()["cache-control"], "no-store", "{from}");
     }
     assert_eq!(body(s.get("/docs/", None).await).await, "<p>docs</p>");
+    // a file is served as it is, without a redirect
+    for (path, content) in [("/docs/index.html", "<p>docs</p>"), ("/empty/file.txt", "x")] {
+        let r = s.get(path, None).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        assert_eq!(body(r).await, content, "{path}");
+    }
     // a folder without an index stays a missing page
     assert_eq!(s.get("/empty", None).await.status(), StatusCode::NOT_FOUND);
 }
