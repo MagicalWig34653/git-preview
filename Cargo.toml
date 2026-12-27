@@ -2,7 +2,7 @@
 name = "git-preview"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Preview any Git ref (branch, PR, commit) in the browser, selected via ?git= and a cookie"
 publish = false
 

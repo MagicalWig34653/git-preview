@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 8, Stand 14.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Fassung 8, Stand 14.12.2026. Umsetzung in **Rust**. Lizenz AGPL-3.0-or-later. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
