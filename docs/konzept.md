@@ -39,7 +39,10 @@ Parametername (`REF_PARAM`, Vorgabe `git`) und Cookie-Name (`COOKIE_NAME`) sind 
 Parameter funktioniert auf jeder Unterseite (`/contact.php?git=feat%2Fmenu`); Pfad und übrige
 Parameter bleiben bei der Umleitung erhalten, das `#fragment` behält der Browser. *Cookie:* Wert ist
 die 40-stellige Commit-ID (ein Link zeigt also einen unveränderlichen Stand),
-`Secure; HttpOnly; SameSite=Lax; Path=/`, 24 Stunden. Nach einem neuen Push erneut `?git=…` aufrufen.
+`Secure; HttpOnly; SameSite=Lax; Path=/`, 24 Stunden. Nach einem neuen Push erneut `?git=…` aufrufen:
+Dafür holt der Dienst vorher frisch (außer beim schon bekannten Commit). Ist der Stand aus dem
+Cookie verschwunden (Zweig oder PR gelöscht oder umgeschrieben, Stand aufgeräumt), sagt eine Seite
+das (410), statt still `DEFAULT_REF` zu zeigen.
 Der Pfad-Präfix `/_preview/` ist reserviert (Gesundheit, später Status und Webhook).
 
 ## 3. Technik (Rust)
@@ -52,9 +55,9 @@ Newsletter-Dienst): ein statisches Binary, ein schlankes Image ohne Root.
 |---|---|
 | `config` | Liest alle Einstellungen aus der Umgebung, prüft Pflichtwerte und Zahlen beim Start. |
 | `refs` | Prüft die Eingabe von `?git=` rein syntaktisch (Abschnitt 7) und ordnet sie einer Art zu: PR, Commit, Branch, Löschen. Keine Ein- oder Ausgabe, voll durch Einheitentests abgedeckt. |
-| `repo` | Spricht mit Git, nur als Argumentliste über `tokio::process::Command`, nie über eine Shell, mit `GIT_TERMINAL_PROMPT=0`. Legt das bare, blobless Repo an, holt Refs (höchstens alle `FETCH_INTERVAL_SECS`), löst eine Eingabe gegen die lokalen Kopien der Remote-Refs zu einer Commit-ID auf, legt Stände an und entfernt sie. Alle schreibenden Git-Schritte laufen nacheinander hinter einer Sperre. |
+| `repo` | Spricht mit Git, nur als Argumentliste über `tokio::process::Command`, nie über eine Shell, mit `GIT_TERMINAL_PROMPT=0`. Legt das bare, blobless Repo an, holt Refs (höchstens alle `FETCH_INTERVAL_SECS`, für `?git=` frisch), löst eine Eingabe gegen die lokalen Kopien der Remote-Refs zu einer Commit-ID auf, legt Stände an und entfernt sie. Alle schreibenden Git-Schritte laufen nacheinander hinter einer Sperre. |
 | `state` | Merkt sich je Stand Anlage und letzten Aufruf in `/data/state.json` und entscheidet beim Aufräumen, welche Stände gehen (reine Funktion mit Zeit als Argument, dadurch ohne Warten testbar). |
-| `server` | axum-Router: `?git=` → Auflösen → Stand anlegen → `302` mit Cookie; sonst Auslieferung der Datei aus dem Stand im Cookie, ohne Cookie aus `DEFAULT_REF`. Feste, neutrale Fehlerseiten (400, 404, 503), nie mit Pfad, Token oder Git-Ausgabe. |
+| `server` | axum-Router: `?git=` → Auflösen → Stand anlegen → `302` mit Cookie; sonst Auslieferung der Datei aus dem Stand im Cookie, ohne Cookie aus `DEFAULT_REF`. Feste, neutrale Fehlerseiten (400, 404, 410, 503), nie mit Pfad, Token oder Git-Ausgabe. |
 
 **Ablauf.** (1) Browser ruft `/?git=pr-12`. (2) `repo` holt die Refs (gedrosselt), (3) löst
 `refs/pull/12/head` zur Commit-ID auf, (4) legt den Stand `/data/stands/<sha>/` an, falls er fehlt,
@@ -121,7 +124,7 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `MAX_REFS` | `20` | Höchstzahl der Stände |
 | `CLEANUP_DAYS` | `7` | Stand ohne Aufruf nach so vielen Tagen löschen |
 | `MAX_DISK_MB` | `2048` | Obergrenze für `/data` (Klon und Stände) |
-| `FETCH_INTERVAL_SECS` | `30` | Refs höchstens so oft vom Remote holen |
+| `FETCH_INTERVAL_SECS` | `30` | Refs ohne `?git=` höchstens so oft vom Remote holen; `?git=` holt frisch (höchstens alle 2 s) |
 | `GIT_TOKEN_FILE` | leer | Datei mit einem nur lesenden Token für private Repos; Git fragt es über `GIT_ASKPASS` ab (Helfer ist das Programm selbst), nie in URL, Konfiguration oder Log; nur https |
 | `ALLOWED_REFS` | leer | *später:* Regex gegen den Ref-Namen (z. B. `^(main\|feat/.*\|pr-[0-9]+)$`); ein Commit nur, wenn ein erlaubter Ref ihn enthält |
 | `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
@@ -140,7 +143,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Ref-Eingabe | Erlaubt sind nur `^pr-[0-9]{1,7}$`, `^[0-9a-f]{7,40}$`, `branch:<name>` und Branch-Namen nach den Regeln von `git check-ref-format` (≤ 100 Zeichen, ohne `..`, `@{`, `//`, Steuerzeichen, Leerzeichen, `~^:?*[\`, führenden Bindestrich, `.lock`-Ende). Danach nur, was es als Remote-Ref gibt. Verzeichnisname ist immer die Commit-ID aus Git, nie die Eingabe. Git nur als Argumentliste mit `--end-of-options`, ohne Shell. |
 | Cookie | Nur `^[0-9a-f]{40}$` wird angenommen, sonst gilt `DEFAULT_REF`. |
 | Pfade | Kein `..` in der Anfrage; die aufgelöste Datei muss im Stand liegen (kanonischer Pfad), Symlinks aus dem Stand heraus werden nicht ausgeliefert. |
-| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
+| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), verschwundenen Stand aus dem Cookie (410), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
 | Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies oder Anmelde-Kopfzeilen üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES`, `PHP_HIDE_HEADERS` ergänzen). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |

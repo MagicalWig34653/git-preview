@@ -21,11 +21,16 @@ use tokio::sync::Mutex;
 pub enum Error {
     /// ref does not exist in the remote, or commit not reachable from a branch or PR
     NotFound,
+    /// the selected commit has no stand any more and is not reachable to build one
+    Gone,
     /// `MAX_DISK_MB` reached
     Full,
     /// Git or disk failed (details only in the log)
     Unavailable,
 }
+
+/// Smallest gap between two fetches that `?git=` asks for, so that it cannot hammer the remote.
+const SELECT_FETCH_GAP: Duration = Duration::from_secs(2);
 
 pub struct Repo {
     cfg: Config,
@@ -50,6 +55,8 @@ struct Auth {
 #[derive(Default)]
 struct Fetch {
     last: Option<Instant>,
+    /// when `default_sha` was last resolved; `?git=` fetches too and must not postpone that
+    default_checked: Option<Instant>,
     default_sha: Option<String>,
 }
 
@@ -141,17 +148,29 @@ impl Repo {
         self.stands_dir.join(sha)
     }
 
-    /// `?git=`: resolve against the remote refs and make sure the stand exists.
+    /// `?git=`: resolve against the current remote refs and make sure the stand exists. Only a
+    /// commit that is already known needs no fetch.
     pub async fn select(&self, input: &RefInput) -> Result<String, Error> {
+        let asked = Instant::now();
         let _git = self.git_lock.lock().await;
-        self.fetch().await;
-        let sha = self.resolve(input).await?;
+        let known = match input {
+            RefInput::Commit(_) => self.resolve(input).await.ok(),
+            _ => None,
+        };
+        let sha = match known {
+            Some(sha) => sha,
+            None => {
+                self.fetch_since(asked).await;
+                self.resolve(input).await?
+            }
+        };
         self.ensure_and_cleanup(&sha, self.default_sha().as_deref()).await?;
         Ok(sha)
     }
 
-    /// Stand to serve for a request: the one from the cookie if it is a known commit, otherwise
-    /// `DEFAULT_REF`. Returns the commit id.
+    /// Stand to serve for a request: the one from the cookie, or `DEFAULT_REF` without one.
+    /// A commit from the cookie that cannot be served any more is [`Error::Gone`], never silently
+    /// replaced. Returns the commit id.
     pub async fn stand_for(&self, cookie: Option<&str>) -> Result<String, Error> {
         if let Some(sha) = cookie.filter(|s| is_full_sha(s)) {
             if self.stand_dir(sha).is_dir() {
@@ -164,12 +183,13 @@ impl Repo {
                 self.ensure_and_cleanup(sha, self.default_sha().as_deref()).await?;
                 return Ok(sha.to_string());
             }
+            return Err(Error::Gone);
         }
         self.default_stand().await
     }
 
     /// Fetches and creates the default stand; also used at startup. Does not wait for other Git
-    /// work if the stand is there and no fetch is due.
+    /// work if the stand is there and recent enough.
     pub async fn default_stand(&self) -> Result<String, Error> {
         if let Some(sha) = self.current_default() {
             return Ok(sha);
@@ -186,15 +206,19 @@ impl Repo {
             .map_err(|_| Error::Unavailable)?;
         // published only once the stand exists: until then visitors keep getting the old one
         self.ensure_and_cleanup(&sha, Some(&sha)).await?;
-        self.fetched.lock().unwrap().default_sha = Some(sha.clone());
+        {
+            let mut f = self.fetched.lock().unwrap();
+            f.default_checked = Some(Instant::now());
+            f.default_sha = Some(sha.clone());
+        }
         Ok(sha)
     }
 
-    /// The default stand, if it is there and no fetch is due.
+    /// The default stand, if it is there and was resolved within `FETCH_INTERVAL_SECS`.
     fn current_default(&self) -> Option<String> {
         let sha = {
             let f = self.fetched.lock().unwrap();
-            if self.fetch_due(&f) {
+            if self.due(f.default_checked) {
                 return None;
             }
             f.default_sha.clone()
@@ -214,20 +238,35 @@ impl Repo {
         self.cleanup_locked(self.default_sha().as_deref(), None).await;
     }
 
-    fn fetch_due(&self, f: &Fetch) -> bool {
-        f.last
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(self.cfg.fetch_interval_secs))
+    /// Whether `FETCH_INTERVAL_SECS` have passed since `at`.
+    fn due(&self, at: Option<Instant>) -> bool {
+        at.is_none_or(|t| t.elapsed() >= Duration::from_secs(self.cfg.fetch_interval_secs))
     }
 
-    /// Only call while holding `git_lock`.
+    /// Fetches if the refs are older than `FETCH_INTERVAL_SECS`. Only call while holding `git_lock`.
     async fn fetch(&self) {
-        {
-            let mut f = self.fetched.lock().unwrap();
-            if !self.fetch_due(&f) {
+        let last = self.fetched.lock().unwrap().last;
+        if self.due(last) {
+            self.fetch_now().await;
+        }
+    }
+
+    /// Makes sure the refs are from a fetch that started after `asked`. Waits out
+    /// `SELECT_FETCH_GAP` rather than answering with older refs. Only call while holding `git_lock`.
+    async fn fetch_since(&self, asked: Instant) {
+        let last = self.fetched.lock().unwrap().last;
+        if let Some(last) = last {
+            if last >= asked {
                 return;
             }
-            f.last = Some(Instant::now());
+            let gap = SELECT_FETCH_GAP.min(Duration::from_secs(self.cfg.fetch_interval_secs));
+            tokio::time::sleep(gap.saturating_sub(last.elapsed())).await;
         }
+        self.fetch_now().await;
+    }
+
+    async fn fetch_now(&self) {
+        self.fetched.lock().unwrap().last = Some(Instant::now());
         if self
             .git(&[
                 "fetch",

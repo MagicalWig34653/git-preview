@@ -43,7 +43,7 @@ docker compose up -d                   # step 3, after the token file exists
 - Only for a quick local test without a proxy: add `ports: ["127.0.0.1:8080:8080"]` and open
   `http://localhost:8080/`. The cookie is marked `Secure`; Chrome and Firefox accept it on `localhost`.
 - Health check: `GET /_preview/health` returns `ok`.
-- Error pages (invalid or unknown branch/PR/commit, missing page, service busy) are short English
+- Error pages (invalid, unknown or vanished branch/PR/commit, missing page, service busy) are short English
   texts like the rest of the project; each one links `/?git=-` back to the default state.
 
 ## Private repository
@@ -107,7 +107,14 @@ sent over https to the host of `REPO_URL`. The file is read each time Git asks, 
 | `?git=-` | clear the cookie, back to `DEFAULT_REF` (every error page links it) |
 | no parameter, no cookie | `DEFAULT_REF` |
 
-The cookie holds the full commit id, so a link shows a fixed state. After a new push, open `?git=…` again.
+The cookie holds the full commit id, so a link shows a fixed state. After a new push, open `?git=…` again:
+it fetches first (except for a commit that is already known), so it shows what you have just pushed.
+The remote is asked at most once every 2 s for this; a second selection in that time waits briefly.
+Visits without `?git=` fetch at most every `FETCH_INTERVAL_SECS`.
+
+If the selected commit has no stand any more and cannot be rebuilt (branch or pull request deleted or
+rewritten, stand cleaned up), the service says so (410) instead of showing the default state; `?git=-`
+or a new `?git=…` leads on.
 
 ## Configuration (environment only)
 
