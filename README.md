@@ -161,4 +161,4 @@ Private Repos über ein nur lesendes Token (`GIT_TOKEN_FILE`), PHP in einem zwei
 Nur für eigene Repos und nur hinter einer Anmeldung betreiben. Konzept: `docs/konzept.md`,
 Entscheidungen: `docs/entscheidungen.md`.
 
-License: MIT
+License: AGPL-3.0-or-later, see [LICENSE](LICENSE). Versions published before this change remain under the MIT License.
