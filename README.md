@@ -14,12 +14,14 @@ Status: static and PHP sites, public and private repositories. Webhook and statu
 
 ## Run it
 
-The image `ghcr.io/magicalwig34653/git-preview` is **private for now**. Until it is public, build it
-yourself from the `Dockerfile`:
+The image `ghcr.io/magicalwig34653/git-preview` is public (multi-arch, `linux/amd64` and `linux/arm64`),
+no login is needed to pull it:
 
 ```sh
-docker build -t ghcr.io/magicalwig34653/git-preview:latest .
+docker pull ghcr.io/magicalwig34653/git-preview:latest
 ```
+
+To build it yourself instead, use `docker build -t ghcr.io/magicalwig34653/git-preview:latest .`.
 
 Then, with Docker Engine 28 or later:
 
@@ -41,7 +43,7 @@ docker compose up -d                   # step 3, after the token file exists
 - Only for a quick local test without a proxy: add `ports: ["127.0.0.1:8080:8080"]` and open
   `http://localhost:8080/`. The cookie is marked `Secure`; Chrome and Firefox accept it on `localhost`.
 - Health check: `GET /_preview/health` returns `ok`.
-- Error pages (invalid or unknown branch/PR/commit, missing page, service busy) are short English
+- Error pages (invalid, unknown or vanished branch/PR/commit, missing page, service busy) are short English
   texts like the rest of the project; each one links `/?git=-` back to the default state.
 
 ## Private repository
@@ -146,7 +148,7 @@ is rejected with 503). `DATA_DIR` must be on a file system with hard links.
 
 ```sh
 cargo test                      # unit tests and end-to-end tests (needs git and php-fpm)
-scripts/image-lokal.sh bauen    # multi-arch image (linux/amd64 + linux/arm64), local only
+scripts/image-local.sh build    # multi-arch image (linux/amd64 + linux/arm64), local only
 scripts/smoke.sh linux/arm64    # compose.example.yaml with a private PHP repository, per platform
 ```
 
@@ -158,4 +160,4 @@ Private Repos über ein nur lesendes Token (`GIT_TOKEN_FILE`), PHP in einem zwei
 Nur für eigene Repos und nur hinter einer Anmeldung betreiben. Konzept: `docs/konzept.md`,
 Entscheidungen: `docs/entscheidungen.md`.
 
-License: MIT
+License: AGPL-3.0-or-later, see [LICENSE](LICENSE). Versions published before this change remain under the MIT License.

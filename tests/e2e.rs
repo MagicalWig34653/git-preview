@@ -387,6 +387,16 @@ async fn invalid_unknown_refs_and_paths_get_neutral_pages() {
             r.status()
         );
     }
+    // the pages are readable on a phone and follow the system's light or dark setting
+    for path in ["/?git=-rf", "/?git=nope", "/missing.html"] {
+        let b = body(s.get(path, None).await).await;
+        for tag in [
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+            "<meta name=\"color-scheme\" content=\"light dark\">",
+        ] {
+            assert!(b.contains(tag), "{path}: {tag} missing in {b}");
+        }
+    }
     // the pages say what is wrong and how to get back
     let unknown = body(s.get("/?git=nope", None).await).await;
     assert!(
@@ -1357,6 +1367,7 @@ async fn directory_without_trailing_slash_redirects_to_it() {
     write(work, "docs/index.html", b"<p>docs</p>");
     write(work, "docs/deep er/index.html", b"<p>deeper</p>");
     write(work, "empty/file.txt", b"x");
+    std::os::unix::fs::symlink("docs", work.join("docs-link")).unwrap();
     git(work, &["add", "."]);
     git(work, &["commit", "-q", "-m", "docs"]);
     git(work, &["push", "-q", "origin", "main"]);
@@ -1365,6 +1376,7 @@ async fn directory_without_trailing_slash_redirects_to_it() {
         ("/docs", "/docs/"),
         ("/docs?a=1&b=%2F", "/docs/?a=1&b=%2F"),
         ("/docs/deep%20er", "/docs/deep%20er/"),
+        ("/docs-link", "/docs-link/"),
         // never to another host
         ("//docs", "/docs/"),
     ] {
@@ -1374,6 +1386,12 @@ async fn directory_without_trailing_slash_redirects_to_it() {
         assert_eq!(r.headers()["cache-control"], "no-store", "{from}");
     }
     assert_eq!(body(s.get("/docs/", None).await).await, "<p>docs</p>");
+    // a file is served as it is, without a redirect
+    for (path, content) in [("/docs/index.html", "<p>docs</p>"), ("/empty/file.txt", "x")] {
+        let r = s.get(path, None).await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        assert_eq!(body(r).await, content, "{path}");
+    }
     // a folder without an index stays a missing page
     assert_eq!(s.get("/empty", None).await.status(), StatusCode::NOT_FOUND);
 }
@@ -1470,4 +1488,102 @@ async fn token_file_needs_only_0600_and_an_unreadable_one_says_what_to_do() {
         let (ok, out) = run_once(&[], &[("REPO_URL", &url), ("GIT_TOKEN_FILE", &file)]);
         assert!(!ok && out.contains("chown") && !out.contains(TOKEN), "{out}");
     }
+}
+
+#[test]
+fn image_script_speaks_english_and_has_no_old_aliases() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/image-local.sh");
+    for args in [&[][..], &["bauen"], &["aufraeumen"]] {
+        let out = Command::new("bash").arg(script).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "Usage: scripts/image-local.sh build|clean\n"
+        );
+    }
+}
+
+/// Commits `text` as `index.html` on the checked out branch and pushes it to `refspec`.
+fn push(remote: &Remote, text: &str, refspec: &str) -> String {
+    write(&remote.work, "index.html", text.as_bytes());
+    git(&remote.work, &["commit", "-q", "-am", text]);
+    git(&remote.work, &["push", "-q", "origin", refspec]);
+    git(&remote.work, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn explicit_selection_right_after_a_push_shows_the_new_state() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("FETCH_INTERVAL_SECS", "30")]).await;
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+    let started = Instant::now();
+
+    // a new branch
+    git(&remote.work, &["checkout", "-q", "-b", "fresh", "main"]);
+    let sha = push(&remote, "fresh v1", "fresh");
+    assert_eq!(s.select("fresh").await, "preview_ref=branch:fresh");
+    assert!(s.stands().contains(&sha));
+
+    // another push to the same branch, selected at once
+    let sha = push(&remote, "fresh v2", "fresh");
+    assert_eq!(s.select("fresh").await, "preview_ref=branch:fresh");
+    assert!(s.stands().contains(&sha));
+
+    // a pull request
+    let sha = push(&remote, "pr 12 v2", "+HEAD:refs/pull/12/head");
+    assert_eq!(s.select("pr-12").await, format!("preview_ref={sha}"));
+
+    // a commit not fetched yet
+    let sha = push(&remote, "fresh v3", "fresh");
+    assert_eq!(s.select(&sha).await, format!("preview_ref={sha}"));
+
+    // the remote is not asked more than once every two seconds
+    assert!(started.elapsed() >= Duration::from_secs(6), "{:?}", started.elapsed());
+
+    // visits without `?git=` stay throttled
+    git(&remote.work, &["checkout", "-q", "main"]);
+    push(&remote, "main v2", "main");
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+#[tokio::test]
+async fn frequent_selections_do_not_keep_the_default_state_old() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("FETCH_INTERVAL_SECS", "3")]).await;
+    git(&remote.work, &["checkout", "-q", "main"]);
+    push(&remote, "main v2", "main");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !body(s.get("/", None).await).await.contains("main v2") {
+        assert!(Instant::now() < deadline, "default state stays old");
+        s.select("feat%2Fmenu").await;
+    }
+}
+
+#[tokio::test]
+async fn a_selected_state_that_is_gone_is_reported_not_replaced_by_the_default() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("MAX_REFS", "1")]).await;
+    let cookie = s.select(&remote.feat).await;
+
+    // removed from disk but still on its branch: built again, no notice
+    s.select("pr-12").await;
+    assert!(!s.stands().contains(&remote.feat));
+    assert!(body(s.get("/", Some(&cookie)).await).await.contains("feat menu"));
+
+    // branch deleted and the stand cleaned up
+    git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
+    s.select("pr-12").await;
+    assert!(!s.stands().contains(&remote.feat));
+    for path in ["/", "/sub/page.html"] {
+        let r = s.get(path, Some(&cookie)).await;
+        assert_eq!(r.status(), StatusCode::GONE, "{path}");
+        let b = body(r).await;
+        assert!(b.contains("The state you selected is no longer available"), "{b}");
+        assert!(b.contains("href=\"/?git=-\""), "{b}");
+        assert!(!b.contains("main v1"), "{b}");
+    }
+    // the way back: clearing the cookie serves the default state again
+    let r = s.get("/?git=-", Some(&cookie)).await;
+    assert!(r.headers()[SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
 }

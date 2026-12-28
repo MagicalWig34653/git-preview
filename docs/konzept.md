@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 9, Stand 25.12.2026. Umsetzung in **Rust**. Lizenz MIT. Was davon gebaut ist, steht in
+Fassung 9, Stand 28.12.2026. Umsetzung in **Rust**. Lizenz AGPL-3.0-or-later. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
@@ -55,9 +55,9 @@ Newsletter-Dienst): ein statisches Binary, ein schlankes Image ohne Root.
 |---|---|
 | `config` | Liest alle Einstellungen aus der Umgebung, prüft Pflichtwerte und Zahlen beim Start. |
 | `refs` | Prüft die Eingabe von `?git=` rein syntaktisch (Abschnitt 7) und ordnet sie einer Art zu: PR, Commit, Branch, Löschen. Keine Ein- oder Ausgabe, voll durch Einheitentests abgedeckt. |
-| `repo` | Spricht mit Git, nur als Argumentliste über `tokio::process::Command`, nie über eine Shell, mit `GIT_TERMINAL_PROMPT=0`. Legt das bare, blobless Repo an, holt Refs (höchstens alle `FETCH_INTERVAL_SECS`), löst eine Eingabe gegen die lokalen Kopien der Remote-Refs zu einer Commit-ID auf, legt Stände an und entfernt sie. Alle schreibenden Git-Schritte laufen nacheinander hinter einer Sperre. |
+| `repo` | Spricht mit Git, nur als Argumentliste über `tokio::process::Command`, nie über eine Shell, mit `GIT_TERMINAL_PROMPT=0`. Legt das bare, blobless Repo an, holt Refs (höchstens alle `FETCH_INTERVAL_SECS`, für `?git=` frisch), löst eine Eingabe gegen die lokalen Kopien der Remote-Refs zu einer Commit-ID auf, legt Stände an und entfernt sie. Alle schreibenden Git-Schritte laufen nacheinander hinter einer Sperre. |
 | `state` | Merkt sich je Stand Anlage und letzten Aufruf in `/data/state.json` und entscheidet beim Aufräumen, welche Stände gehen (reine Funktion mit Zeit als Argument, dadurch ohne Warten testbar). |
-| `server` | axum-Router: `?git=` → Auflösen → Stand anlegen → `302` mit Cookie; sonst Auslieferung der Datei aus dem Stand im Cookie, ohne Cookie aus `DEFAULT_REF`. Feste, neutrale Fehlerseiten (400, 404, 503), nie mit Pfad, Token oder Git-Ausgabe. |
+| `server` | axum-Router: `?git=` → Auflösen → Stand anlegen → `302` mit Cookie; sonst Auslieferung der Datei aus dem Stand im Cookie, ohne Cookie aus `DEFAULT_REF`. Feste, neutrale Fehlerseiten (400, 404, 410, 503), nie mit Pfad, Token oder Git-Ausgabe. |
 
 **Ablauf.** (1) Browser ruft `/?git=pr-12`. (2) `repo` holt die Refs (gedrosselt), (3) löst
 `refs/pull/12/head` zur Commit-ID auf, (4) legt den Stand `/data/stands/<sha>/` an, falls er fehlt,
@@ -124,7 +124,7 @@ verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 | `MAX_REFS` | `20` | Höchstzahl der Stände |
 | `CLEANUP_DAYS` | `7` | Stand ohne Aufruf nach so vielen Tagen löschen |
 | `MAX_DISK_MB` | `2048` | Obergrenze für `/data` (Klon und Stände) |
-| `FETCH_INTERVAL_SECS` | `30` | Refs höchstens so oft vom Remote holen |
+| `FETCH_INTERVAL_SECS` | `30` | Refs ohne `?git=` höchstens so oft vom Remote holen; `?git=` holt frisch (höchstens alle 2 s) |
 | `GIT_TOKEN_FILE` | leer | Datei mit einem nur lesenden Token für private Repos; Git fragt es über `GIT_ASKPASS` ab (Helfer ist das Programm selbst), nie in URL, Konfiguration oder Log; nur https |
 | `ALLOWED_REFS` | leer | *später:* Regex gegen den Ref-Namen (z. B. `^(main\|feat/.*\|pr-[0-9]+)$`); ein Commit nur, wenn ein erlaubter Ref ihn enthält |
 | `WEBHOOK_SECRET` / `WEBHOOK_SECRET_FILE` | leer | *später:* gesetzt nimmt `POST /_preview/webhook` (HMAC-SHA256, `X-Hub-Signature-256`) `push` und `pull_request` an, holt sofort die Refs und löscht den Stand eines geschlossenen PRs; leer antwortet der Pfad 404 |
@@ -156,7 +156,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 - `.github/workflows/ci.yml`: fmt, clippy, test; danach je Architektur ein Image-Bau auf einem
   passenden Runner (amd64, arm64) mit Smoke-Test (`scripts/smoke.sh`), ohne Push. Der Push nach GHCR
   (`:<kurzer sha>`, `:latest`, ein Multi-Arch-Manifest) läuft vorerst lokal nach grünen Smokes
-  (`scripts/image-lokal.sh`).
+  (`scripts/image-local.sh`).
 - `compose.example.yaml` (zwei Container) mit `example.com` als Platzhalter.
 
 ## 9. Reihenfolge danach
@@ -189,5 +189,5 @@ Zu Punkt 5 verworfen:
 - *Andere Möglichkeit:* dauerhaft ein Container. Einfacher im Betrieb, aber Code aus einem PR könnte
   dann an das Token kommen.
 
-Außerdem offen: Das Image `ghcr.io/magicalwig34653/git-preview` ist derzeit **privat**. Bis es
-öffentlich ist, baut man es selbst aus dem `Dockerfile` (README, Abschnitt „Run it“).
+Entschieden (Projektinhaber, 7.12.): Das Image `ghcr.io/magicalwig34653/git-preview` ist öffentlich wie das
+Repo, zum Ziehen braucht es kein Login (README, Abschnitt „Run it“).
