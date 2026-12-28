@@ -21,9 +21,8 @@ use tokio::sync::Mutex;
 pub enum Error {
     /// ref does not exist in the remote, or commit not reachable from a branch or PR
     NotFound,
-    /// the branch of a cookie (or `DEFAULT_REF`) does not exist in the remote
-    BranchGone,
-    /// the selected commit has no stand any more and is not reachable to build one
+    /// the selection cannot be served any more: the followed branch (or `DEFAULT_REF`) does not
+    /// exist in the remote, or the commit has no stand and is not reachable to build one
     Gone,
     /// `MAX_DISK_MB` reached
     Full,
@@ -160,20 +159,21 @@ impl Repo {
 
     /// `?git=`: resolve against the current remote refs and make sure the stand exists. A branch
     /// stays a branch, so that the cookie follows it; everything else is fixed to the commit. Only a
-    /// commit that is already known needs no fetch.
+    /// commit that is already known needs no fetch. A commit whose stand is still there stays
+    /// selectable after its branch or pull request was rewritten or deleted.
     pub async fn select(&self, input: &RefInput) -> Result<Selection, Error> {
         let asked = Instant::now();
         let _git = self.git_lock.lock().await;
         if let RefInput::Branch(name) = input {
             self.fetch_since(asked).await;
             self.follow(name).await.map_err(|e| match e {
-                Error::BranchGone => Error::NotFound,
+                Error::Gone => Error::NotFound,
                 e => e,
             })?;
             return Ok(Selection::Branch(name.clone()));
         }
         let known = match input {
-            RefInput::Commit(_) => self.resolve(input).await.ok(),
+            RefInput::Commit(c) => self.resolve(input).await.ok().or_else(|| self.kept_stand(c)),
             _ => None,
         };
         let sha = match known {
@@ -189,7 +189,7 @@ impl Repo {
 
     /// Stand to serve for a request: the one the cookie selects, without a usable cookie
     /// `DEFAULT_REF`. Returns the commit id. A selection that cannot be served any more
-    /// ([`Error::BranchGone`], [`Error::Gone`]) is never silently replaced.
+    /// ([`Error::Gone`]) is never silently replaced.
     pub async fn stand_for(&self, cookie: Option<&Selection>) -> Result<String, Error> {
         match cookie {
             Some(Selection::Branch(name)) => self.branch_stand(name).await,
@@ -214,7 +214,7 @@ impl Repo {
     /// work if the stand is there and recent enough.
     pub async fn default_stand(&self) -> Result<String, Error> {
         self.branch_stand(&self.cfg.default_ref).await.map_err(|e| match e {
-            Error::BranchGone => Error::Unavailable,
+            Error::Gone => Error::Unavailable,
             e => e,
         })
     }
@@ -233,7 +233,7 @@ impl Repo {
         self.fetch().await;
         match self.follow(name).await {
             // without the default branch nothing was ever fetched: that says nothing about `name`
-            Err(Error::BranchGone)
+            Err(Error::Gone)
                 if self
                     .resolve(&RefInput::Branch(self.cfg.default_ref.clone()))
                     .await
@@ -271,7 +271,7 @@ impl Repo {
         let sha = self
             .resolve(&RefInput::Branch(name.to_string()))
             .await
-            .map_err(|_| Error::BranchGone)?;
+            .map_err(|_| Error::Gone)?;
         if let Some(head) = self.fetched.lock().unwrap().heads.get_mut(name) {
             head.building = true;
         }
@@ -296,6 +296,17 @@ impl Repo {
         };
         f.heads.insert(name.to_string(), head);
         Ok(sha)
+    }
+
+    /// The one built stand whose commit id starts with `prefix`. It was reachable when it was built.
+    fn kept_stand(&self, prefix: &str) -> Option<String> {
+        let mut found = std::fs::read_dir(&self.stands_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| is_full_sha(name) && name.starts_with(prefix));
+        let sha = found.next()?;
+        found.next().is_none().then_some(sha)
     }
 
     fn default_sha(&self) -> Option<String> {

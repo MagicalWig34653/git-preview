@@ -109,10 +109,18 @@ sent over https to the host of `REPO_URL`. The file is read each time Git asks, 
 
 A **branch link follows the branch**: the cookie holds the branch name, and after a push (also a force
 push) the next page load shows the new state, at the latest `FETCH_INTERVAL_SECS` after the push.
-If the branch is deleted or renamed, a page says so; `?git=-` leads back.
 A **commit link** (`?git=9f8e7d6`) and a pull request link (`?git=pr-12`) show a fixed state (the
 cookie holds the commit id); after a new push to a pull request, open `?git=pr-12` again. The cookie
 lasts 24 hours.
+
+`?git=` fetches first (except for a commit that is already known), so it shows what you have just
+pushed; the remote is asked at most once every 2 s for this, a second selection in that time waits
+briefly.
+
+A commit link keeps working after its branch was rewritten or deleted, as long as the service still
+has that stand (see `CLEANUP_DAYS`, `MAX_REFS`, `MAX_DISK_MB`). If a selected branch is deleted or
+renamed, or a selected commit has no stand any more and cannot be rebuilt, the service says so (410)
+instead of showing the default state; `?git=-` or a new `?git=…` leads on.
 
 ## Configuration (environment only)
 

@@ -41,8 +41,11 @@ Parameter bleiben bei der Umleitung erhalten, das `#fragment` behält der Browse
 `Secure; HttpOnly; SameSite=Lax; Path=/`, 24 Stunden. Bei einem Branch ist der Wert `branch:<name>`
 (prozentkodiert): Die Vorschau folgt dem Branch, auch nach einem Force-Push; der neue Stand erscheint
 beim nächsten Laden, spätestens `FETCH_INTERVAL_SECS` nach dem Push. Ist der Branch gelöscht oder
-umbenannt, sagt das eine eigene Seite (404). Bei Commit und PR ist der Wert die 40-stellige Commit-ID
-(fester Stand); nach einem neuen Push in einen PR erneut `?git=pr-<n>` aufrufen.
+umbenannt, sagt das eine Seite (410). Bei Commit und PR ist der Wert die 40-stellige Commit-ID
+(fester Stand); nach einem neuen Push in einen PR erneut `?git=pr-<n>` aufrufen. `?git=` holt vorher
+frisch (außer beim schon bekannten Commit). Ein Commit-Link geht auch nach umgeschriebenem oder
+gelöschtem Zweig weiter auf, solange der Stand noch da ist; ist er aufgeräumt und nicht mehr baubar,
+sagt das dieselbe Seite (410), statt still `DEFAULT_REF` zu zeigen.
 Der Pfad-Präfix `/_preview/` ist reserviert (Gesundheit, später Status und Webhook).
 
 ## 3. Technik (Rust)
@@ -143,7 +146,7 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Ref-Eingabe | Erlaubt sind nur `^pr-[0-9]{1,7}$`, `^[0-9a-f]{7,40}$`, `branch:<name>` und Branch-Namen nach den Regeln von `git check-ref-format` (≤ 100 Zeichen, ohne `..`, `@{`, `//`, Steuerzeichen, Leerzeichen, `~^:?*[\`, führenden Bindestrich, `.lock`-Ende). Danach nur, was es als Remote-Ref gibt. Verzeichnisname ist immer die Commit-ID aus Git, nie die Eingabe. Git nur als Argumentliste mit `--end-of-options`, ohne Shell. |
 | Cookie | Nur `^[0-9a-f]{40}$` oder `branch:<name>` mit einem nach obigen Regeln gültigen Namen wird angenommen, sonst gilt `DEFAULT_REF`. Ein Branch wird nur gegen die Remote-Refs aufgelöst. |
 | Pfade | Kein `..` in der Anfrage; die aufgelöste Datei muss im Stand liegen (kanonischer Pfad), Symlinks aus dem Stand heraus werden nicht ausgeliefert. |
-| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), verschwundenen Branch (404), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
+| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), verschwundenen Branch oder Stand aus dem Cookie (410), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
 | Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies oder Anmelde-Kopfzeilen üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES`, `PHP_HIDE_HEADERS` ergänzen). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |

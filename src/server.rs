@@ -310,7 +310,6 @@ fn resolve_path(root: &Path, docroot: &str, raw_path: &str) -> Option<PathBuf> {
 fn error_page(e: Error, param: &str) -> Response {
     match e {
         Error::NotFound => page(StatusCode::NOT_FOUND, Msg::UnknownRef, param),
-        Error::BranchGone => page(StatusCode::NOT_FOUND, Msg::BranchGone, param),
         Error::Gone => page(StatusCode::GONE, Msg::GoneRef, param),
         Error::Full | Error::Unavailable => page(StatusCode::SERVICE_UNAVAILABLE, Msg::Unavailable, param),
     }
@@ -319,7 +318,6 @@ fn error_page(e: Error, param: &str) -> Response {
 enum Msg {
     InvalidRef,
     UnknownRef,
-    BranchGone,
     GoneRef,
     MissingPage,
     Unavailable,
@@ -332,9 +330,8 @@ fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
     let text = match msg {
         Msg::InvalidRef => "This is not a valid branch, pull request or commit.",
         Msg::UnknownRef => "This branch, pull request or commit does not exist (or is not reachable from a branch).",
-        Msg::BranchGone => "The branch of this preview does not exist any more (deleted or renamed).",
         Msg::GoneRef => {
-            "The state you selected is no longer available: its branch or pull request was deleted or rewritten."
+            "The state you selected is no longer available: its branch or pull request was deleted, renamed or rewritten."
         }
         Msg::MissingPage => "This page does not exist in the selected state.",
         Msg::Unavailable => "This preview is not available right now. Please try again later.",

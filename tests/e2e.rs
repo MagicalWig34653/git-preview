@@ -472,6 +472,36 @@ async fn rewritten_branch_is_followed() {
 }
 
 #[tokio::test]
+async fn commit_link_still_opens_after_its_branch_was_rewritten_or_deleted() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    let commit = s.select(&remote.feat).await;
+    git(&remote.work, &["checkout", "-q", "-B", "feat/menu", &remote.main]);
+    write(&remote.work, "index.html", b"<h1>rewritten</h1>");
+    git(&remote.work, &["commit", "-q", "-am", "rewritten"]);
+    git(&remote.work, &["push", "-q", "-f", "origin", "feat/menu"]);
+    for rewritten in [true, false] {
+        if !rewritten {
+            git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
+        }
+        // somebody else's request fetches: the old commit is on no branch any more
+        s.get("/", None).await;
+        let repo = s.data.path().join("repo.git");
+        assert_eq!(git(&repo, &["for-each-ref", "--contains", &remote.feat]), "");
+        // the cookie, and the link opened again by somebody without one, full and short
+        assert_eq!(body(s.get("/", Some(&commit)).await).await, "<h1>feat menu</h1>");
+        for link in [&remote.feat[..], &remote.feat[..7]] {
+            let c = s.select(link).await;
+            assert_eq!(c, commit, "rewritten={rewritten} ?git={link}");
+            assert_eq!(body(s.get("/", Some(&c)).await).await, "<h1>feat menu</h1>");
+        }
+    }
+    // a commit that never was a stand and is not on a branch or PR stays refused
+    let r = s.get(&format!("/?git={}", "0".repeat(40)), None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn deleted_branch_gets_a_clear_page_and_a_commit_link_stays() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[]).await;
@@ -480,10 +510,11 @@ async fn deleted_branch_gets_a_clear_page_and_a_commit_link_stays() {
     git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
     for p in ["/", "/style.css"] {
         let r = s.get(p, Some(&feat)).await;
-        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        assert_eq!(r.status(), StatusCode::GONE, "{p}");
         assert!(r.headers().get(SET_COOKIE).is_none());
         let b = body(r).await;
-        assert!(b.contains("The branch of this preview does not exist any more"), "{b}");
+        assert!(b.contains("The state you selected is no longer available"), "{b}");
+        assert!(b.contains("deleted, renamed or rewritten"), "{b}");
         assert!(b.contains("href=\"/?git=-\""), "{b}");
     }
     assert_eq!(body(s.get("/", Some(&commit)).await).await, "<h1>feat menu</h1>");
@@ -521,7 +552,7 @@ async fn forged_cookies_select_nothing_but_existing_branches() {
         assert_eq!(body(r).await, "<h1>main v1</h1>", "{c}");
     }
     let r = s.get("/", Some("preview_ref=branch:nope")).await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(r.status(), StatusCode::GONE);
     let b = body(r).await;
     assert!(!b.contains("nope") && !b.contains("file://"), "{b}");
     assert_eq!(s.stands(), vec![remote.main.clone()]);
@@ -948,7 +979,7 @@ async fn private_repo_without_or_with_wrong_token_gives_neutral_503() {
                 !b.contains("wrong-token") && !b.contains("127.0.0.1") && !b.contains("fatal"),
                 "{b}"
             );
-            assert!(!b.contains("does not exist any more"), "{b}");
+            assert!(!b.contains("no longer available"), "{b}");
         }
         assert!(!s.log().contains("wrong-token"), "token in the log");
         assert!(s.stands().is_empty());
