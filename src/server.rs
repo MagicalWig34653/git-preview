@@ -2,7 +2,7 @@
 //! PHP scripts run in the PHP-FPM container, if one is configured.
 use crate::config::Config;
 use crate::php;
-use crate::refs::{RefInput, is_full_sha, parse};
+use crate::refs::{RefInput, Selection, parse};
 use crate::repo::{Error, Repo};
 use axum::{
     Router,
@@ -100,8 +100,8 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
         }
         return select(&app, uri.path(), &pairs, value).await;
     }
-    let cookie = cookie_value(&headers, &app.cfg.cookie_name);
-    let sha = match app.repo.stand_for(cookie.as_deref()).await {
+    let cookie = selection_from_cookie(&headers, &app.cfg.cookie_name);
+    let sha = match app.repo.stand_for(cookie.as_ref()).await {
         Ok(s) => s,
         Err(e) => return error_page(e, &app.cfg.ref_param),
     };
@@ -227,7 +227,10 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
     let cookie = match input {
         RefInput::Clear => format!("{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
         input => match app.repo.select(&input).await {
-            Ok(sha) => format!("{name}={sha}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax"),
+            Ok(selection) => {
+                let value = selection.cookie_value();
+                format!("{name}={value}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax")
+            }
             Err(e) => return error_page(e, &app.cfg.ref_param),
         },
     };
@@ -242,7 +245,7 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
     }
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+fn selection_from_cookie(headers: &HeaderMap, name: &str) -> Option<Selection> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -250,8 +253,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .flat_map(|v| v.split(';'))
         .filter_map(|p| p.trim().split_once('='))
         .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_string())
-        .filter(|v| is_full_sha(v))
+        .and_then(|(_, v)| Selection::from_cookie(v))
 }
 
 async fn serve_file(app: &App, real: &Path, head: bool) -> Response {
@@ -329,7 +331,7 @@ fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
         Msg::InvalidRef => "This is not a valid branch, pull request or commit.",
         Msg::UnknownRef => "This branch, pull request or commit does not exist (or is not reachable from a branch).",
         Msg::GoneRef => {
-            "The state you selected is no longer available: its branch or pull request was deleted or rewritten."
+            "The state you selected is no longer available: its branch or pull request was deleted, renamed or rewritten."
         }
         Msg::MissingPage => "This page does not exist in the selected state.",
         Msg::Unavailable => "This preview is not available right now. Please try again later.",

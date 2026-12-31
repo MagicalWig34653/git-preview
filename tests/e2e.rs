@@ -107,6 +107,17 @@ impl Remote {
     }
 }
 
+impl Remote {
+    /// Commits `index.html` on `branch` and pushes it.
+    fn push(&self, branch: &str, index: &str) -> String {
+        git(&self.work, &["checkout", "-q", branch]);
+        write(&self.work, "index.html", index.as_bytes());
+        git(&self.work, &["commit", "-q", "-am", "next"]);
+        git(&self.work, &["push", "-q", "origin", branch]);
+        git(&self.work, &["rev-parse", "HEAD"])
+    }
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -285,11 +296,11 @@ async fn git_param_sets_cookie_redirects_and_serves_selected_stand() {
     assert_eq!(r.status(), StatusCode::FOUND);
     assert_eq!(r.headers()[LOCATION], "/");
     let sc = r.headers()[SET_COOKIE].to_str().unwrap();
-    assert!(sc.starts_with(&format!("preview_ref={}", remote.feat)), "{sc}");
+    assert!(sc.starts_with("preview_ref=branch:feat/menu;"), "{sc}");
     for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=86400"] {
         assert!(sc.contains(attr), "{attr} missing in {sc}");
     }
-    let feat = format!("preview_ref={}", remote.feat);
+    let feat = "preview_ref=branch:feat/menu".to_string();
     assert!(body(s.get("/", Some(&feat)).await).await.contains("feat menu"));
     // without cookie still main
     assert!(body(s.get("/", None).await).await.contains("main v1"));
@@ -299,7 +310,7 @@ async fn git_param_sets_cookie_redirects_and_serves_selected_stand() {
     assert_eq!(pr, format!("preview_ref={}", remote.pr));
     assert!(body(s.get("/", Some(&pr)).await).await.contains("pr 12"));
     let short = s.select(&remote.feat[..7]).await;
-    assert_eq!(short, feat);
+    assert_eq!(short, format!("preview_ref={}", remote.feat));
     // branch whose name looks like a commit: explicit prefix
     let b = s.select("branch:feat%2Fmenu").await;
     assert_eq!(b, feat);
@@ -412,23 +423,139 @@ async fn invalid_unknown_refs_and_paths_get_neutral_pages() {
 }
 
 #[tokio::test]
-async fn new_push_is_picked_up_on_next_selection() {
+async fn branch_link_follows_new_pushes_and_commit_link_stays() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[]).await;
-    let first = s.select("feat%2Fmenu").await;
-    git(&remote.work, &["checkout", "-q", "feat/menu"]);
-    write(&remote.work, "index.html", b"<h1>feat menu v2</h1>");
-    git(&remote.work, &["commit", "-q", "-am", "feat v2"]);
+    let plain = s.select("feat%2Fmenu").await;
+    let prefixed = s.select("branch:feat%2Fmenu").await;
+    let commit = s.select(&remote.feat).await;
+    let pr = s.select("pr-12").await;
+    for (i, version) in ["feat menu v2", "feat menu v3"].iter().enumerate() {
+        remote.push("feat/menu", &format!("<h1>{version}</h1>"));
+        // same cookie, no new ?git=
+        for c in [&plain, &prefixed] {
+            assert!(body(s.get("/", Some(c)).await).await.contains(version), "push {i}: {c}");
+        }
+        assert_eq!(body(s.get("/", Some(&commit)).await).await, "<h1>feat menu</h1>");
+        assert_eq!(body(s.get("/", Some(&pr)).await).await, "<h1>pr 12</h1>");
+    }
+}
+
+#[tokio::test]
+async fn branch_link_follows_with_the_next_fetch_round_also_when_another_request_fetched() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("FETCH_INTERVAL_SECS", "5")]).await;
+    let feat = s.select("feat%2Fmenu").await;
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>feat menu</h1>");
+    assert_eq!(body(s.get("/", None).await).await, "<h1>main v1</h1>");
+    remote.push("feat/menu", "<h1>feat menu v2</h1>");
+    remote.push("main", "<h1>main v2</h1>");
+    // inside the fetch interval nothing is asked
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>feat menu</h1>");
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    // somebody else's ?git= does the fetch: followers and visitors without cookie still move on
+    s.select("pr-12").await;
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>feat menu v2</h1>");
+    assert_eq!(body(s.get("/", None).await).await, "<h1>main v2</h1>");
+}
+
+#[tokio::test]
+async fn rewritten_branch_is_followed() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    let feat = s.select("feat%2Fmenu").await;
+    git(&remote.work, &["checkout", "-q", "-B", "feat/menu", &remote.main]);
+    write(&remote.work, "index.html", b"<h1>rewritten</h1>");
+    git(&remote.work, &["commit", "-q", "-am", "rewritten"]);
+    git(&remote.work, &["push", "-q", "-f", "origin", "feat/menu"]);
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>rewritten</h1>");
+}
+
+#[tokio::test]
+async fn commit_link_still_opens_after_its_branch_was_rewritten_or_deleted() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    let commit = s.select(&remote.feat).await;
+    git(&remote.work, &["checkout", "-q", "-B", "feat/menu", &remote.main]);
+    write(&remote.work, "index.html", b"<h1>rewritten</h1>");
+    git(&remote.work, &["commit", "-q", "-am", "rewritten"]);
+    git(&remote.work, &["push", "-q", "-f", "origin", "feat/menu"]);
+    for rewritten in [true, false] {
+        if !rewritten {
+            git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
+        }
+        // somebody else's request fetches: the old commit is on no branch any more
+        s.get("/", None).await;
+        let repo = s.data.path().join("repo.git");
+        assert_eq!(git(&repo, &["for-each-ref", "--contains", &remote.feat]), "");
+        // the cookie, and the link opened again by somebody without one, full and short
+        assert_eq!(body(s.get("/", Some(&commit)).await).await, "<h1>feat menu</h1>");
+        for link in [&remote.feat[..], &remote.feat[..7]] {
+            let c = s.select(link).await;
+            assert_eq!(c, commit, "rewritten={rewritten} ?git={link}");
+            assert_eq!(body(s.get("/", Some(&c)).await).await, "<h1>feat menu</h1>");
+        }
+    }
+    // a commit that never was a stand and is not on a branch or PR stays refused
+    let r = s.get(&format!("/?git={}", "0".repeat(40)), None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleted_branch_gets_a_clear_page_and_a_commit_link_stays() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    let feat = s.select("feat%2Fmenu").await;
+    let commit = s.select(&remote.feat).await;
+    git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
+    for p in ["/", "/style.css"] {
+        let r = s.get(p, Some(&feat)).await;
+        assert_eq!(r.status(), StatusCode::GONE, "{p}");
+        assert!(r.headers().get(SET_COOKIE).is_none());
+        let b = body(r).await;
+        assert!(b.contains("The state you selected is no longer available"), "{b}");
+        assert!(b.contains("deleted, renamed or rewritten"), "{b}");
+        assert!(b.contains("href=\"/?git=-\""), "{b}");
+    }
+    assert_eq!(body(s.get("/", Some(&commit)).await).await, "<h1>feat menu</h1>");
+    assert_eq!(body(s.get("/", None).await).await, "<h1>main v1</h1>");
+    // the branch comes back under the same name: the link works again
     git(&remote.work, &["push", "-q", "origin", "feat/menu"]);
-    let second = s.select("feat%2Fmenu").await;
-    assert_ne!(first, second);
-    assert!(body(s.get("/", Some(&second)).await).await.contains("feat menu v2"));
-    // the old link still shows the old stand
-    assert!(
-        body(s.get("/", Some(&first)).await)
-            .await
-            .contains("<h1>feat menu</h1>")
-    );
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>feat menu</h1>");
+}
+
+#[tokio::test]
+async fn branch_names_with_cookie_delimiters_are_followed() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    git(&remote.work, &["checkout", "-q", "-b", "a;b,c\"d%e=ü", "main"]);
+    git(&remote.work, &["push", "-q", "origin", "a;b,c\"d%e=ü"]);
+    let c = s.select("a%3Bb%2Cc%22d%25e%3D%C3%BC").await;
+    assert_eq!(c, "preview_ref=branch:a%3Bb%2Cc%22d%25e%3D%C3%BC");
+    remote.push("a;b,c\"d%e=ü", "<h1>odd v2</h1>");
+    assert_eq!(body(s.get("/", Some(&c)).await).await, "<h1>odd v2</h1>");
+}
+
+#[tokio::test]
+async fn forged_cookies_select_nothing_but_existing_branches() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[]).await;
+    for c in [
+        "branch:..%2F..%2Fetc",
+        "branch:--upload-pack=x",
+        "branch:main~1",
+        "branch:%FF",
+        "branch:",
+        "../../etc",
+    ] {
+        let r = s.get("/", Some(&format!("preview_ref={c}"))).await;
+        assert_eq!(body(r).await, "<h1>main v1</h1>", "{c}");
+    }
+    let r = s.get("/", Some("preview_ref=branch:nope")).await;
+    assert_eq!(r.status(), StatusCode::GONE);
+    let b = body(r).await;
+    assert!(!b.contains("nope") && !b.contains("file://"), "{b}");
+    assert_eq!(s.stands(), vec![remote.main.clone()]);
 }
 
 #[tokio::test]
@@ -817,14 +944,31 @@ async fn private_repo_is_served_with_token_file_and_token_stays_out_of_log_data_
 }
 
 #[tokio::test]
+async fn private_repo_branch_link_follows_the_branch() {
+    let remote = Remote::new();
+    let url = private_http(&remote).await;
+    let (_t, file) = token_file(&format!("{TOKEN}\n"));
+    let s = Server::start_url(&url, &[("GIT_TOKEN_FILE", &file)]).await;
+    let feat = s.select("feat%2Fmenu").await;
+    remote.push("feat/menu", "<h1>feat menu v2</h1>");
+    assert_eq!(body(s.get("/", Some(&feat)).await).await, "<h1>feat menu v2</h1>");
+    assert!(!s.log().contains(TOKEN), "token in the log");
+}
+
+#[tokio::test]
 async fn private_repo_without_or_with_wrong_token_gives_neutral_503() {
     let remote = Remote::new();
     let url = private_http(&remote).await;
     let (_t, wrong) = token_file("wrong-token-0badc0de");
     for extra in [vec![], vec![("GIT_TOKEN_FILE", wrong.as_str())]] {
         let s = Server::start_url(&url, &extra).await;
-        for p in ["/", "/?git=feat%2Fmenu"] {
-            let r = s.get(p, None).await;
+        for (p, cookie) in [
+            ("/", None),
+            ("/?git=feat%2Fmenu", None),
+            // nothing was ever fetched: not "the branch is gone"
+            ("/", Some("preview_ref=branch:feat/menu")),
+        ] {
+            let r = s.get(p, cookie).await;
             assert!(
                 r.status() == StatusCode::SERVICE_UNAVAILABLE || r.status() == StatusCode::NOT_FOUND,
                 "{p}: {}",
@@ -835,6 +979,7 @@ async fn private_repo_without_or_with_wrong_token_gives_neutral_503() {
                 !b.contains("wrong-token") && !b.contains("127.0.0.1") && !b.contains("fatal"),
                 "{b}"
             );
+            assert!(!b.contains("no longer available"), "{b}");
         }
         assert!(!s.log().contains("wrong-token"), "token in the log");
         assert!(s.stands().is_empty());
@@ -1407,11 +1552,13 @@ async fn explicit_selection_right_after_a_push_shows_the_new_state() {
     // a new branch
     git(&remote.work, &["checkout", "-q", "-b", "fresh", "main"]);
     let sha = push(&remote, "fresh v1", "fresh");
-    assert_eq!(s.select("fresh").await, format!("preview_ref={sha}"));
+    assert_eq!(s.select("fresh").await, "preview_ref=branch:fresh");
+    assert!(s.stands().contains(&sha));
 
     // another push to the same branch, selected at once
     let sha = push(&remote, "fresh v2", "fresh");
-    assert_eq!(s.select("fresh").await, format!("preview_ref={sha}"));
+    assert_eq!(s.select("fresh").await, "preview_ref=branch:fresh");
+    assert!(s.stands().contains(&sha));
 
     // a pull request
     let sha = push(&remote, "pr 12 v2", "+HEAD:refs/pull/12/head");
@@ -1447,7 +1594,7 @@ async fn frequent_selections_do_not_keep_the_default_state_old() {
 async fn a_selected_state_that_is_gone_is_reported_not_replaced_by_the_default() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[("MAX_REFS", "1")]).await;
-    let cookie = s.select("feat%2Fmenu").await;
+    let cookie = s.select(&remote.feat).await;
 
     // removed from disk but still on its branch: built again, no notice
     s.select("pr-12").await;

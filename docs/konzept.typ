@@ -4,9 +4,9 @@
 #set document(title: "git-preview: Konzept, Fassung 9", author: "git-preview")
 #set page(paper: "a4", margin: (x: 18mm, y: 17mm), footer: context [
   #set text(8pt, fill: luma(110))
-  git-preview · Konzept Fassung 9 · Stand 27.12.2026 #h(1fr) #counter(page).display("1 / 1", both: true)
+  git-preview · Konzept Fassung 9 · Stand 28.12.2026 #h(1fr) #counter(page).display("1 / 1", both: true)
 ])
-#set text(font: "Helvetica Neue", size: 9.5pt, lang: "de")
+#set text(font: ("Helvetica Neue", "Liberation Sans"), size: 9.5pt, lang: "de")
 #set par(justify: false, leading: 0.6em, spacing: 0.85em)
 #let blau = rgb("#1d4e89")
 #let hell = rgb("#e7eef7")

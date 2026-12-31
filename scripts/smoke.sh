@@ -162,7 +162,7 @@ log "GET /                -> $main"
 echo "$main" | grep -q 'smoke main, PHP 8 computes 42' || fail "PHP of main"
 hdr=$(curl -sS -o /dev/null -D - "$BASE/?git=feat%2Fsmoke")
 echo "$hdr" | grep -qi '^location: /' || fail "redirect"
-cookie=$(echo "$hdr" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(preview_ref=[0-9a-f]\{40\}\).*/\1/p')
+cookie=$(echo "$hdr" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(preview_ref=branch:feat\/smoke\).*/\1/p')
 [ -n "$cookie" ] || fail "cookie"
 feat=$(curl -fsS -H "Cookie: $cookie" "$BASE/") || fail "selected stand"
 log "GET /?git=feat/smoke -> $feat"

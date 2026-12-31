@@ -1,7 +1,7 @@
 # git-preview: jeder Git-Stand live im Browser
 
 Ein generischer Vorschau-Server für statische und PHP-Repos, zum Selbst-Hosten.
-Fassung 8, Stand 14.12.2026. Umsetzung in **Rust**. Lizenz AGPL-3.0-or-later. Was davon gebaut ist, steht in
+Fassung 9, Stand 28.12.2026. Umsetzung in **Rust**. Lizenz AGPL-3.0-or-later. Was davon gebaut ist, steht in
 Abschnitt 8; was entschieden und was noch offen ist, in Abschnitt 10.
 
 ## 1. Worum es geht
@@ -30,19 +30,22 @@ Vergleichsansicht zweier Stände, Anmeldung, TLS.
 |---|---|---|
 | `?git=pr-12` | Pull Request 12, aktueller Kopf | `refs/pull/12/head` muss existieren |
 | `?git=9f8e7d6` | Commit, 7 bis 40 Hex-Zeichen | eindeutig und von einem Branch oder PR erreichbar |
-| `?git=feat%2Fmenu` | Branch, URL-kodiert | `refs/heads/feat/menu` muss existieren |
+| `?git=feat%2Fmenu` | Branch, URL-kodiert; folgt neuen Pushes | `refs/heads/feat/menu` muss existieren |
 | `?git=branch:abc1234` | Branch, dessen Name wie ein Commit aussieht | wie Branch |
 | `?git=-` | Cookie löschen | – |
 | ohne Parameter, ohne Cookie | `DEFAULT_REF` (z. B. `main`), aktueller Stand | – |
 
 Parametername (`REF_PARAM`, Vorgabe `git`) und Cookie-Name (`COOKIE_NAME`) sind einstellbar. Der
 Parameter funktioniert auf jeder Unterseite (`/contact.php?git=feat%2Fmenu`); Pfad und übrige
-Parameter bleiben bei der Umleitung erhalten, das `#fragment` behält der Browser. *Cookie:* Wert ist
-die 40-stellige Commit-ID (ein Link zeigt also einen unveränderlichen Stand),
-`Secure; HttpOnly; SameSite=Lax; Path=/`, 24 Stunden. Nach einem neuen Push erneut `?git=…` aufrufen:
-Dafür holt der Dienst vorher frisch (außer beim schon bekannten Commit). Ist der Stand aus dem
-Cookie verschwunden (Zweig oder PR gelöscht oder umgeschrieben, Stand aufgeräumt), sagt eine Seite
-das (410), statt still `DEFAULT_REF` zu zeigen.
+Parameter bleiben bei der Umleitung erhalten, das `#fragment` behält der Browser. *Cookie:*
+`Secure; HttpOnly; SameSite=Lax; Path=/`, 24 Stunden. Bei einem Branch ist der Wert `branch:<name>`
+(prozentkodiert): Die Vorschau folgt dem Branch, auch nach einem Force-Push; der neue Stand erscheint
+beim nächsten Laden, spätestens `FETCH_INTERVAL_SECS` nach dem Push. Ist der Branch gelöscht oder
+umbenannt, sagt das eine Seite (410). Bei Commit und PR ist der Wert die 40-stellige Commit-ID
+(fester Stand); nach einem neuen Push in einen PR erneut `?git=pr-<n>` aufrufen. `?git=` holt vorher
+frisch (außer beim schon bekannten Commit). Ein Commit-Link geht auch nach umgeschriebenem oder
+gelöschtem Zweig weiter auf, solange der Stand noch da ist; ist er aufgeräumt und nicht mehr baubar,
+sagt das dieselbe Seite (410), statt still `DEFAULT_REF` zu zeigen.
 Der Pfad-Präfix `/_preview/` ist reserviert (Gesundheit, später Status und Webhook).
 
 ## 3. Technik (Rust)
@@ -62,8 +65,8 @@ Newsletter-Dienst): ein statisches Binary, ein schlankes Image ohne Root.
 **Ablauf.** (1) Browser ruft `/?git=pr-12`. (2) `repo` holt die Refs (gedrosselt), (3) löst
 `refs/pull/12/head` zur Commit-ID auf, (4) legt den Stand `/data/stands/<sha>/` an, falls er fehlt,
 (5) `state` merkt den Aufruf, das Aufräumen läuft. (6) Antwort `302` auf dieselbe Adresse ohne
-`git=`, mit `Set-Cookie`. (7) Jeder weitere Aufruf liest das Cookie, prüft es auf
-`^[0-9a-f]{40}$` und liefert die Datei aus `/data/stands/<sha>/<DOCROOT_SUBDIR>/<pfad>`.
+`git=`, mit `Set-Cookie`. (7) Jeder weitere Aufruf liest das Cookie, prüft es (Commit-ID oder
+`branch:<name>`, ein Branch wird zur aktuellen Commit-ID aufgelöst) und liefert die Datei aus `/data/stands/<sha>/<DOCROOT_SUBDIR>/<pfad>`.
 
 **Auslieferung.** Statische Dateien liefert der Rust-Dienst selbst aus, mit MIME-Typ nach
 Dateiendung, `index.php`/`index.html` für Verzeichnisse, ohne Symlinks zu folgen, die aus dem Stand
@@ -141,9 +144,9 @@ eigene oder vertrauenswürdige Repos und nur hinter einer Anmeldung.
 | Regel | Umsetzung |
 |---|---|
 | Ref-Eingabe | Erlaubt sind nur `^pr-[0-9]{1,7}$`, `^[0-9a-f]{7,40}$`, `branch:<name>` und Branch-Namen nach den Regeln von `git check-ref-format` (≤ 100 Zeichen, ohne `..`, `@{`, `//`, Steuerzeichen, Leerzeichen, `~^:?*[\`, führenden Bindestrich, `.lock`-Ende). Danach nur, was es als Remote-Ref gibt. Verzeichnisname ist immer die Commit-ID aus Git, nie die Eingabe. Git nur als Argumentliste mit `--end-of-options`, ohne Shell. |
-| Cookie | Nur `^[0-9a-f]{40}$` wird angenommen, sonst gilt `DEFAULT_REF`. |
+| Cookie | Nur `^[0-9a-f]{40}$` oder `branch:<name>` mit einem nach obigen Regeln gültigen Namen wird angenommen, sonst gilt `DEFAULT_REF`. Ein Branch wird nur gegen die Remote-Refs aufgelöst. |
 | Pfade | Kein `..` in der Anfrage; die aufgelöste Datei muss im Stand liegen (kanonischer Pfad), Symlinks aus dem Stand heraus werden nicht ausgeliefert. |
-| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), verschwundenen Stand aus dem Cookie (410), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
+| Fehlerseiten | Feste Texte, nie mit Pfad, Token oder Git-Ausgabe. Eigene Texte für ungültige Eingabe (400), unbekannten Stand (404), verschwundenen Branch oder Stand aus dem Cookie (410), fehlende Seite im gewählten Stand (404) und „nicht verfügbar“ (503); jede Seite verlinkt den Rückweg `/?git=-`. |
 | Container | Ohne Root (feste UID), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` für `/tmp`; nur ein Port, nur im Proxy-Netz. |
 | Token und PHP | Zwei Container: nur `git-preview` bekommt das Token. `web` führt PHP aus, ohne Token, ohne Klon, Stände nur lesend, eigene UID, internes Netz. Der Smoke-Test sucht je Architektur aus PHP heraus nach dem Token. |
 | Was Code aus `web` erreicht | Netz `internal` und `gateway_mode_ipv4: isolated` (Docker 28+): kein Internet, kein Docker-Host. `git-preview` antwortet der Adresse von `PHP_FPM` nichts (403), sonst ließe sich ohne Anmeldung jeder Stand wählen. PHP bekommt weder das eigene Cookie noch die Sitzungs-Cookies oder Anmelde-Kopfzeilen üblicher Anmelde-Proxys (`PHP_HIDE_COOKIES`, `PHP_HIDE_HEADERS` ergänzen). Jedes weitere Netz an `web` öffnet jedem Zweig alles darin. |
