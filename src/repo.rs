@@ -30,6 +30,16 @@ pub enum Error {
     Unavailable,
 }
 
+/// All branches and pull requests, without file contents.
+const FETCH: &[&str] = &[
+    "fetch",
+    "--quiet",
+    "--prune",
+    "--no-tags",
+    "--filter=blob:none",
+    "origin",
+];
+
 /// Smallest gap between two fetches that `?git=` asks for, so that it cannot hammer the remote.
 const SELECT_FETCH_GAP: Duration = Duration::from_secs(2);
 
@@ -43,6 +53,11 @@ pub struct Repo {
     /// written only while `git_lock` is held, but readable without it
     fetched: SyncMutex<Fetch>,
     state: SyncMutex<State>,
+    /// commits that did not fit under `MAX_DISK_MB`, with the default stand of that time: building
+    /// them again would only download their files again
+    rejected: SyncMutex<HashSet<(String, Option<String>)>>,
+    /// the default stand with which even a fresh repository copy was over `MAX_DISK_MB`
+    hopeless: SyncMutex<Option<Option<String>>>,
     auth: Option<Auth>,
 }
 
@@ -108,6 +123,8 @@ impl Repo {
             git_lock: Mutex::new(()),
             fetched: SyncMutex::new(Fetch::default()),
             state: SyncMutex::new(state),
+            rejected: SyncMutex::default(),
+            hopeless: SyncMutex::default(),
             auth,
             cfg,
         };
@@ -121,15 +138,15 @@ impl Repo {
             }
         }
         if !repo.git_dir.join("HEAD").exists() {
-            repo.init_bare()
+            repo.init_bare(&repo.git_dir)
                 .await
                 .map_err(|_| "cannot initialise the repository".to_string())?;
         }
         Ok(repo)
     }
 
-    async fn init_bare(&self) -> Result<(), Error> {
-        let dir = self.git_dir.to_string_lossy().into_owned();
+    async fn init_bare(&self, path: &Path) -> Result<(), Error> {
+        let dir = path.to_string_lossy().into_owned();
         git(None, None, &["init", "--quiet", "--bare", &dir]).await?;
         let url = self.cfg.repo_url.as_str();
         for args in [
@@ -147,7 +164,7 @@ impl Repo {
                 "+refs/pull/*/head:refs/pull/*/head",
             ],
         ] {
-            self.git(args).await?;
+            git(Some(path), self.auth.as_ref(), args).await?;
         }
         Ok(())
     }
@@ -370,18 +387,7 @@ impl Repo {
 
     async fn fetch_now(&self) {
         self.fetched.lock().unwrap().last = Some(Instant::now());
-        if self
-            .git(&[
-                "fetch",
-                "--quiet",
-                "--prune",
-                "--no-tags",
-                "--filter=blob:none",
-                "origin",
-            ])
-            .await
-            .is_err()
-        {
+        if self.git(FETCH).await.is_err() {
             tracing::warn!("fetch failed, using the refs already known");
         }
         self.check_heads().await;
@@ -422,11 +428,19 @@ impl Repo {
     }
 
     async fn ensure_and_cleanup(&self, sha: &str, default: Option<&str>) -> Result<(), Error> {
+        let key = (sha.to_string(), default.map(str::to_string));
+        let hopeless = *self.hopeless.lock().unwrap() == Some(key.1.clone());
+        if !self.stand_dir(sha).is_dir() && (hopeless || self.rejected.lock().unwrap().contains(&key)) {
+            return Err(Error::Full);
+        }
         let created = self.ensure_stand(sha).await?;
         self.touch(sha);
         if created {
-            self.cleanup_locked(default, Some(sha)).await;
+            let settled = self.cleanup_locked(default, Some(sha)).await;
             if !self.stand_dir(sha).is_dir() {
+                if settled {
+                    self.rejected.lock().unwrap().insert(key);
+                }
                 return Err(Error::Full);
             }
         }
@@ -509,8 +523,15 @@ impl Repo {
     }
 
     /// Applies `CLEANUP_DAYS`, `MAX_REFS` and `MAX_DISK_MB`. The default stand is kept; `new` is
-    /// kept for days and count, and removed last if the disk limit cannot be met otherwise.
-    async fn cleanup_locked(&self, default: Option<&str>, new: Option<&str>) {
+    /// kept for days and count. If the disk limit cannot be met by removing other stands, the
+    /// repository copy is discarded and fetched again, and only then `new` is removed. Returns false
+    /// if that fetch failed, so the outcome may be different next time. Only call while holding
+    /// `git_lock`.
+    async fn cleanup_locked(&self, default: Option<&str>, new: Option<&str>) -> bool {
+        // left by a process or request that stopped in the middle of `reclone`
+        for name in ["repo.git.new", "repo.git.old"] {
+            let _ = tokio::fs::remove_dir_all(self.cfg.data_dir.join(name)).await;
+        }
         self.forget_missing();
         let protect: Vec<&str> = default.into_iter().chain(new).collect();
         let snapshot = self.state.lock().unwrap().clone();
@@ -518,20 +539,58 @@ impl Repo {
             self.remove_stand(&sha).await;
         }
         let limit = self.cfg.max_disk_mb.saturating_mul(1024 * 1024);
+        let key = Some(default.map(str::to_string));
+        // whether this run fetched the copy again, once it has tried
+        let mut recloned = None;
         loop {
             if disk_usage(&self.cfg.data_dir).await <= limit {
-                return;
+                return true;
             }
             let snapshot = self.state.lock().unwrap().clone();
-            let victim = eviction_order(&snapshot, &protect)
-                .into_iter()
-                .next()
-                .or_else(|| new.filter(|n| Some(*n) != default).map(str::to_string));
-            match victim {
-                Some(sha) if snapshot.stands.contains_key(&sha) => self.remove_stand(&sha).await,
-                _ => return,
+            if let Some(sha) = eviction_order(&snapshot, &protect).first() {
+                self.remove_stand(sha).await;
+                continue;
+            }
+            if recloned.is_none() && *self.hopeless.lock().unwrap() != key {
+                recloned = Some(self.reclone().await);
+                continue;
+            }
+            match new.filter(|n| Some(*n) != default && snapshot.stands.contains_key(*n)) {
+                Some(sha) => self.remove_stand(sha).await,
+                None => break,
             }
         }
+        if recloned == Some(true) {
+            tracing::error!("MAX_DISK_MB is too small for the default stand and the history of the repository");
+            *self.hopeless.lock().unwrap() = key;
+        }
+        recloned != Some(false)
+    }
+
+    /// Discards the repository copy and fetches it again, which leaves the history without the file
+    /// contents fetched since (the stands keep theirs in the store). The old copy is only removed
+    /// once the new one is complete.
+    async fn reclone(&self) -> bool {
+        let new = self.cfg.data_dir.join("repo.git.new");
+        let old = self.cfg.data_dir.join("repo.git.old");
+        let fetched = match self.init_bare(&new).await {
+            Ok(()) => git(Some(&new), self.auth.as_ref(), FETCH).await,
+            Err(e) => Err(e),
+        };
+        // no await between the renames: a cancelled request cannot leave the service without a copy
+        let swapped = fetched.is_ok()
+            && std::fs::rename(&self.git_dir, &old).is_ok()
+            && (std::fs::rename(&new, &self.git_dir).is_ok() || {
+                let _ = std::fs::rename(&old, &self.git_dir);
+                false
+            });
+        let _ = tokio::fs::remove_dir_all(if swapped { &old } else { &new }).await;
+        if swapped {
+            tracing::info!("repository copy discarded and fetched again");
+        } else {
+            tracing::warn!("repository copy kept: it could not be fetched again");
+        }
+        swapped
     }
 
     /// Drops state entries whose directory vanished (e.g. removed by hand).

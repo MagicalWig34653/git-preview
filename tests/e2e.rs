@@ -742,10 +742,14 @@ async fn copy_grown_by_many_branches_stays_within_the_limit() {
 async fn limit_too_small_for_the_default_state_does_not_fetch_again_and_again() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[("MAX_DISK_MB", "0")]).await;
+    let used = git_preview::repo::disk_usage(s.data.path()).await;
     for value in ["feat%2Fmenu", "pr-12", "big"] {
         let r = s.get(&format!("/?git={value}"), None).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+    // no file of a state that can never fit is downloaded into the copy
+    let now = git_preview::repo::disk_usage(s.data.path()).await;
+    assert!(now < used + 1024 * 1024, "{used} -> {now}");
     // once for the default state built at startup, never again
     assert_eq!(discards(&s), 1, "{}", s.log());
     assert!(body(s.get("/", None).await).await.contains("main v1"));

@@ -110,7 +110,15 @@ Fall; Vorgabe 2048 MB.
 seit `CLEANUP_DAYS` Tagen nicht aufgerufen wurde, wenn mehr als `MAX_REFS` Stände da sind (der am
 längsten nicht aufgerufene zuerst) und wenn `MAX_DISK_MB` für `/data` überschritten ist (gleiche
 Reihenfolge, bis die Grenze wieder eingehalten wird). Passt ein neuer Stand nicht unter
-`MAX_DISK_MB`, wird er wieder entfernt und abgelehnt (neutrale Seite, 503). Geschlossene PRs
+`MAX_DISK_MB`, wird er wieder entfernt und abgelehnt (neutrale Seite, 503).
+
+*Klon neu holen.* Der Klon behält die Dateiinhalte jedes je gebauten Stands, auch eines abgelehnten.
+Reicht das Entfernen der anderen Stände nicht, verwirft der Dienst deshalb den Klon und holt ihn neu
+(nur Historie; die Dateien der Stände liegen im Dateispeicher). Die alte Kopie verschwindet erst, wenn
+die neue vollständig ist, sonst bleibt sie. Endloses Neuholen gibt es nicht: Ein abgelehnter Commit
+wird ohne erneutes Herunterladen abgelehnt, und ist auch die frische Kopie samt Standard-Stand zu groß,
+baut der Dienst keine neuen Stände mehr, bis sich `DEFAULT_REF` bewegt oder er neu startet
+(Meldung im Log: `MAX_DISK_MB` ist zu klein). Geschlossene PRs
 verschwinden ohne Webhook über Tage und Grenzen (Abschnitt 10, Punkt 7).
 
 ## 6. Konfiguration: nur ENV
@@ -180,7 +188,7 @@ danach erteilten Bauauftrag und wurden dem Projektinhaber als Fragen gestellt; b
 |---|---|---|---|
 | 1 | Name | entschieden | `git-preview`, passt zu `?git=`. |
 | 2 | Alter Entwurf für einen Vorschau-Server im Repo einer Anwendung | entschieden | Wird geschlossen; dieses Projekt ersetzt ihn. Betrifft nicht dieses Repo. |
-| 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Kein zusätzliches Aufräumen des Klons. |
+| 3 | Speicher | entschieden | 186 bis 299 MB für 20 Stände (gemessen, Abschnitt 5) werden angenommen; `MAX_DISK_MB` begrenzt. Ist der Klon allein zu groß, wird er verworfen und neu geholt (entschieden 31.12., Abschnitt 5). |
 | 4 | `git worktree` oder Verzeichnisse aus harten Links | entschieden 06.12., umgesetzt | Harte Links auf einen gemeinsamen Dateispeicher (Abschnitt 5). |
 | 5 | Ein oder zwei Container | entschieden 06.12., umgesetzt | Zwei Container aus einem Image, sobald PHP oder ein Token dazukommt: `git-preview` mit Token, `web` mit PHP ohne Token. |
 | 6 | `OVERLAY_DIR` | entschieden | Bleibt als Einstellung (Abschnitt 6), noch nicht gebaut. |
