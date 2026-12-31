@@ -704,8 +704,11 @@ async fn small_branch_opens_again_after_a_too_big_branch() {
     let remote = Remote::new();
     let s = Server::start(&remote, &[("MAX_DISK_MB", "2")]).await;
     s.get("/", None).await;
+    // what a fetch that was cut off would leave
+    write(s.data.path(), "repo.git.new/left", &[0; 3 * 1024 * 1024]);
     let r = s.get("/?git=big", None).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!s.data.path().join("repo.git.new").exists());
     let feat = s.select("feat%2Fmenu").await;
     assert!(body(s.get("/", Some(&feat)).await).await.contains("feat menu"));
     assert!(git_preview::repo::disk_usage(s.data.path()).await <= 2 * 1024 * 1024);
