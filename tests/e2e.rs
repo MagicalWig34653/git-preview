@@ -676,6 +676,111 @@ async fn max_disk_rejects_stand_that_does_not_fit() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A repository copy that alone is over MAX_DISK_MB is discarded and fetched again.
+
+/// Commits `mb` MB of its own pseudo-random bytes on a new branch off main and pushes it.
+fn heavy_branch(remote: &Remote, name: &str, seed: u32, mb: usize) {
+    let mut x = seed;
+    let data: Vec<u8> = (0..mb * 1024 * 1024)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as u8
+        })
+        .collect();
+    git(&remote.work, &["checkout", "-q", "-b", name, "main"]);
+    write(&remote.work, "index.html", format!("<h1>{name}</h1>").as_bytes());
+    write(&remote.work, "data.bin", &data);
+    git(&remote.work, &["add", "."]);
+    git(&remote.work, &["commit", "-q", "-m", name]);
+    git(&remote.work, &["push", "-q", "origin", name]);
+}
+
+fn discards(s: &Server) -> usize {
+    s.log().matches("repository copy discarded").count()
+}
+
+#[tokio::test]
+async fn small_branch_opens_again_after_a_too_big_branch() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "2")]).await;
+    s.get("/", None).await;
+    // what a fetch that was cut off would leave
+    write(s.data.path(), "repo.git.new/left", &[0; 3 * 1024 * 1024]);
+    let r = s.get("/?git=big", None).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!s.data.path().join("repo.git.new").exists());
+    let feat = s.select("feat%2Fmenu").await;
+    assert!(body(s.get("/", Some(&feat)).await).await.contains("feat menu"));
+    assert!(git_preview::repo::disk_usage(s.data.path()).await <= 2 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn asking_again_for_a_too_big_branch_does_not_fetch_the_copy_again() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "2")]).await;
+    for _ in 0..3 {
+        let r = s.get("/?git=big", None).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(discards(&s), 1, "{}", s.log());
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+#[tokio::test]
+async fn copy_grown_by_many_branches_stays_within_the_limit() {
+    let remote = Remote::new();
+    for i in 1..=6 {
+        heavy_branch(&remote, &format!("heavy{i}"), i, 1);
+    }
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "5")]).await;
+    for i in 1..=6 {
+        s.select(&format!("heavy{i}")).await;
+        let used = git_preview::repo::disk_usage(s.data.path()).await;
+        assert!(used <= 5 * 1024 * 1024, "after heavy{i}: {used}");
+    }
+    assert!(discards(&s) >= 1);
+}
+
+#[tokio::test]
+async fn limit_too_small_for_the_default_state_does_not_fetch_again_and_again() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "0")]).await;
+    let used = git_preview::repo::disk_usage(s.data.path()).await;
+    for value in ["feat%2Fmenu", "pr-12", "big"] {
+        let r = s.get(&format!("/?git={value}"), None).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // no file of a state that can never fit is downloaded into the copy
+    let now = git_preview::repo::disk_usage(s.data.path()).await;
+    assert!(now < used + 1024 * 1024, "{used} -> {now}");
+    // once for the default state built at startup, never again
+    assert_eq!(discards(&s), 1, "{}", s.log());
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+#[tokio::test]
+async fn copy_is_kept_when_it_cannot_be_fetched_again() {
+    let remote = Remote::new();
+    // same files as main, so it can be built without the remote
+    git(&remote.work, &["checkout", "-q", "-b", "same", "main"]);
+    git(&remote.work, &["commit", "-q", "--allow-empty", "-m", "same files"]);
+    let same = git(&remote.work, &["rev-parse", "HEAD"]);
+    let s = Server::start(&remote, &[("MAX_DISK_MB", "0")]).await;
+    git(&remote.work, &["push", "-q", "origin", "same"]);
+    s.get("/", None).await; // learns the new branch
+    let bare = PathBuf::from(remote.url.trim_start_matches("file://"));
+    std::fs::rename(&bare, bare.with_extension("gone")).unwrap();
+    // startup used up the one attempt: a restart tries again, now without a remote
+    let data = s.data.path().to_str().unwrap();
+    let again = Server::start(&remote, &[("MAX_DISK_MB", "0"), ("DATA_DIR", data)]).await;
+    let r = again.get(&format!("/?git={same}"), None).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body(again.get("/", None).await).await.contains("main v1"));
+    assert!(again.log().contains("repository copy kept"), "{}", again.log());
+    assert!(!s.data.path().join("repo.git.new").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
 // Stands are directories of hard links into one shared, read-only file store.
 
 #[tokio::test]

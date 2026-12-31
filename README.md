@@ -150,7 +150,11 @@ needs them. Each state is a plain directory `stands/<commit id>` made of hard li
 file no state uses any more is deleted. They are the files as committed: `.gitattributes` conversions
 (such as `eol=crlf`) are not applied, submodules stay empty folders. Limits: `MAX_REFS`, `CLEANUP_DAYS`,
 `MAX_DISK_MB` (each file counted once; least recently used state first; a new state that does not fit
-is rejected with 503). `DATA_DIR` must be on a file system with hard links.
+is rejected with 503). If removing states is not enough, the clone (which keeps the file contents of
+every state ever built) is discarded and fetched again; if even a fresh clone and the default state
+exceed the limit, no new state is built until `DEFAULT_REF` moves or the service restarts, and the log
+says so. While the clone is fetched again the old one is kept, so disk use is briefly higher.
+`DATA_DIR` must be on a file system with hard links.
 
 ## Development
 
