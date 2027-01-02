@@ -24,6 +24,8 @@ pub enum Error {
     /// the selection cannot be served any more: the followed branch (or `DEFAULT_REF`) does not
     /// exist in the remote, or the commit has no stand and is not reachable to build one
     Gone,
+    /// a selection needs fresh refs and the remote cannot be asked
+    Unreachable,
     /// `MAX_DISK_MB` reached
     Full,
     /// Git or disk failed (details only in the log)
@@ -71,6 +73,8 @@ struct Auth {
 #[derive(Default)]
 struct Fetch {
     last: Option<Instant>,
+    /// the last fetch did not get through to the remote
+    failed: bool,
     /// followed branches (`DEFAULT_REF` and those of cookies) with the stand served for them
     heads: HashMap<String, Head>,
 }
@@ -182,7 +186,7 @@ impl Repo {
         let asked = Instant::now();
         let _git = self.git_lock.lock().await;
         if let RefInput::Branch(name) = input {
-            self.fetch_since(asked).await;
+            self.fetch_since(asked).await?;
             self.follow(name).await.map_err(|e| match e {
                 Error::Gone => Error::NotFound,
                 e => e,
@@ -196,7 +200,7 @@ impl Repo {
         let sha = match known {
             Some(sha) => sha,
             None => {
-                self.fetch_since(asked).await;
+                self.fetch_since(asked).await?;
                 self.resolve(input).await?
             }
         };
@@ -372,23 +376,34 @@ impl Repo {
     }
 
     /// Makes sure the refs are from a fetch that started after `asked`. Waits out
-    /// `SELECT_FETCH_GAP` rather than answering with older refs. Only call while holding `git_lock`.
-    async fn fetch_since(&self, asked: Instant) {
+    /// `SELECT_FETCH_GAP` rather than answering with older refs; if the remote cannot be asked, that
+    /// is an error, not a reason to use them. Only call while holding `git_lock`.
+    async fn fetch_since(&self, asked: Instant) -> Result<(), Error> {
         let last = self.fetched.lock().unwrap().last;
-        if let Some(last) = last {
-            if last >= asked {
-                return;
+        if last.is_none_or(|last| last < asked) {
+            if let Some(last) = last {
+                let gap = SELECT_FETCH_GAP.min(Duration::from_secs(self.cfg.fetch_interval_secs));
+                tokio::time::sleep(gap.saturating_sub(last.elapsed())).await;
             }
-            let gap = SELECT_FETCH_GAP.min(Duration::from_secs(self.cfg.fetch_interval_secs));
-            tokio::time::sleep(gap.saturating_sub(last.elapsed())).await;
+            self.fetch_now().await;
         }
-        self.fetch_now().await;
+        if self.fetched.lock().unwrap().failed {
+            return Err(Error::Unreachable);
+        }
+        Ok(())
     }
 
     async fn fetch_now(&self) {
-        self.fetched.lock().unwrap().last = Some(Instant::now());
+        {
+            let mut f = self.fetched.lock().unwrap();
+            f.last = Some(Instant::now());
+            // stays set if the request is cancelled before the fetch is through
+            f.failed = true;
+        }
         if self.git(FETCH).await.is_err() {
             tracing::warn!("fetch failed, using the refs already known");
+        } else {
+            self.fetched.lock().unwrap().failed = false;
         }
         self.check_heads().await;
     }

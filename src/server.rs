@@ -103,7 +103,19 @@ async fn handle(State(app): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
     let cookie = selection_from_cookie(&headers, &app.cfg.cookie_name);
     let sha = match app.repo.stand_for(cookie.as_ref()).await {
         Ok(s) => s,
-        Err(e) => return error_page(e, &app.cfg.ref_param),
+        Err(e) => {
+            // the notice is shown once: the next visit gets the default state. A style sheet or
+            // image of the old page must not use it up before a page was asked for.
+            let forget = matches!(e, Error::Gone)
+                && headers
+                    .get("sec-fetch-dest")
+                    .is_none_or(|d| d == "document" || d == "iframe");
+            let mut res = error_page(e, &app.cfg.ref_param);
+            if forget && let Ok(c) = HeaderValue::from_str(&clear_cookie(&app.cfg.cookie_name)) {
+                res.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            return res;
+        }
     };
     let (file, docroot, is_dir) = match find_file(&app, &sha, uri.path()) {
         Ok(found) => found,
@@ -225,7 +237,7 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
     }
     let name = &app.cfg.cookie_name;
     let cookie = match input {
-        RefInput::Clear => format!("{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+        RefInput::Clear => clear_cookie(name),
         input => match app.repo.select(&input).await {
             Ok(selection) => {
                 let value = selection.cookie_value();
@@ -243,6 +255,10 @@ async fn select(app: &App, path: &str, pairs: &[(String, String)], value: &str) 
     } else {
         page(StatusCode::BAD_REQUEST, Msg::InvalidRef, &app.cfg.ref_param)
     }
+}
+
+fn clear_cookie(name: &str) -> String {
+    format!("{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
 }
 
 fn selection_from_cookie(headers: &HeaderMap, name: &str) -> Option<Selection> {
@@ -310,7 +326,8 @@ fn resolve_path(root: &Path, docroot: &str, raw_path: &str) -> Option<PathBuf> {
 fn error_page(e: Error, param: &str) -> Response {
     match e {
         Error::NotFound => page(StatusCode::NOT_FOUND, Msg::UnknownRef, param),
-        Error::Gone => page(StatusCode::GONE, Msg::GoneRef, param),
+        Error::Gone => page(StatusCode::NOT_FOUND, Msg::GoneRef, param),
+        Error::Unreachable => page(StatusCode::SERVICE_UNAVAILABLE, Msg::Unreachable, param),
         Error::Full | Error::Unavailable => page(StatusCode::SERVICE_UNAVAILABLE, Msg::Unavailable, param),
     }
 }
@@ -321,6 +338,7 @@ enum Msg {
     GoneRef,
     MissingPage,
     Unavailable,
+    Unreachable,
     Unsupported,
     PhpDisabled,
 }
@@ -335,6 +353,9 @@ fn page(status: StatusCode, msg: Msg, param: &str) -> Response {
         }
         Msg::MissingPage => "This page does not exist in the selected state.",
         Msg::Unavailable => "This preview is not available right now. Please try again later.",
+        Msg::Unreachable => {
+            "The repository cannot be reached right now, so your latest push cannot be shown. Please try again later."
+        }
         Msg::Unsupported => "This request is not supported.",
         Msg::PhpDisabled => "This is a PHP page, and PHP is not enabled for this preview.",
     };
