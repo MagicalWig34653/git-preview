@@ -115,12 +115,14 @@ lasts 24 hours.
 
 `?git=` fetches first (except for a commit that is already known), so it shows what you have just
 pushed; the remote is asked at most once every 2 s for this, a second selection in that time waits
-briefly.
+briefly. If the repository cannot be reached at that moment, the service says so (503) and does not
+set the selection; pages already selected and known commit links keep working.
 
 A commit link keeps working after its branch was rewritten or deleted, as long as the service still
 has that stand (see `CLEANUP_DAYS`, `MAX_REFS`, `MAX_DISK_MB`). If a selected branch is deleted or
-renamed, or a selected commit has no stand any more and cannot be rebuilt, the service says so (410)
-instead of showing the default state; `?git=-` or a new `?git=…` leads on.
+renamed, or a selected commit has no stand any more and cannot be rebuilt, the next page says so
+(404) instead of showing the default state, and clears the cookie: after that you see the default
+state, until you choose with `?git=…` again.
 
 ## Configuration (environment only)
 

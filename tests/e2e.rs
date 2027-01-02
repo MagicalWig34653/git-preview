@@ -510,8 +510,8 @@ async fn deleted_branch_gets_a_clear_page_and_a_commit_link_stays() {
     git(&remote.work, &["push", "-q", "origin", "--delete", "feat/menu"]);
     for p in ["/", "/style.css"] {
         let r = s.get(p, Some(&feat)).await;
-        assert_eq!(r.status(), StatusCode::GONE, "{p}");
-        assert!(r.headers().get(SET_COOKIE).is_none());
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        assert_clears_cookie(&r);
         let b = body(r).await;
         assert!(b.contains("The state you selected is no longer available"), "{b}");
         assert!(b.contains("deleted, renamed or rewritten"), "{b}");
@@ -552,7 +552,7 @@ async fn forged_cookies_select_nothing_but_existing_branches() {
         assert_eq!(body(r).await, "<h1>main v1</h1>", "{c}");
     }
     let r = s.get("/", Some("preview_ref=branch:nope")).await;
-    assert_eq!(r.status(), StatusCode::GONE);
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
     let b = body(r).await;
     assert!(!b.contains("nope") && !b.contains("file://"), "{b}");
     assert_eq!(s.stands(), vec![remote.main.clone()]);
@@ -1712,14 +1712,57 @@ async fn a_selected_state_that_is_gone_is_reported_not_replaced_by_the_default()
     assert!(!s.stands().contains(&remote.feat));
     for path in ["/", "/sub/page.html"] {
         let r = s.get(path, Some(&cookie)).await;
-        assert_eq!(r.status(), StatusCode::GONE, "{path}");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_clears_cookie(&r);
         let b = body(r).await;
         assert!(b.contains("The state you selected is no longer available"), "{b}");
         assert!(b.contains("href=\"/?git=-\""), "{b}");
         assert!(!b.contains("main v1"), "{b}");
     }
+    // a style sheet or script of the old page must not use up the notice: the cookie stays until
+    // a page is asked for
+    for (dest, clears) in [("style", false), ("empty", false), ("document", true), ("iframe", true)] {
+        let r = s
+            .client
+            .get(format!("{}/style.css", s.base))
+            .header(COOKIE, &cookie)
+            .header("sec-fetch-dest", dest)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{dest}");
+        assert_eq!(r.headers().get(SET_COOKIE).is_some(), clears, "{dest}");
+    }
     // the way back: clearing the cookie serves the default state again
     let r = s.get("/?git=-", Some(&cookie)).await;
     assert!(r.headers()[SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
     assert!(body(s.get("/", None).await).await.contains("main v1"));
+}
+
+/// The browser drops the selection, so its next request gets the default state.
+fn assert_clears_cookie(r: &reqwest::Response) {
+    let c = r.headers()[SET_COOKIE].to_str().unwrap();
+    assert!(c.starts_with("preview_ref=;") && c.contains("Max-Age=0"), "{c}");
+}
+
+#[tokio::test]
+async fn selection_with_an_unreachable_remote_says_so_instead_of_showing_the_old_state() {
+    let remote = Remote::new();
+    let s = Server::start(&remote, &[("FETCH_INTERVAL_SECS", "30")]).await;
+    let cookie = s.select("feat%2Fmenu").await;
+    remote.push("feat/menu", "<h1>feat v2</h1>");
+    let bare = PathBuf::from(remote.url.trim_start_matches("file://"));
+    std::fs::rename(&bare, bare.with_extension("gone")).unwrap();
+
+    for value in ["feat%2Fmenu", "pr-12", "0123456789"] {
+        let r = s.get(&format!("/?git={value}"), None).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{value}");
+        assert!(r.headers().get(SET_COOKIE).is_none(), "{value}");
+        let b = body(r).await;
+        assert!(b.contains("The repository cannot be reached"), "{b}");
+    }
+    // what is there stays usable: cookies, the default state and a commit link
+    assert!(body(s.get("/", Some(&cookie)).await).await.contains("feat menu"));
+    assert!(body(s.get("/", None).await).await.contains("main v1"));
+    s.select(&remote.feat).await;
 }
